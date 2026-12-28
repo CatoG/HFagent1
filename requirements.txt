@@ -3,12 +3,8 @@ python-dotenv
 
 langchain>=0.2
 langchain-community>=0.2
-langchain-huggingface>=0.1
+langchain-openrouter
 
-huggingface_hub>=0.23
-transformers>=4.40
-accelerate
-torch
 wikipedia
 ddgs
 arxiv

@@ -41,93 +41,68 @@ from evidence import (
 warnings.filterwarnings("ignore", category=UserWarning, module="wikipedia")
 load_dotenv()
 
-if os.path.exists("/data"):
-    os.environ.setdefault("HF_HOME", "/data/.huggingface")
-
 import gradio as gr
 import yfinance as yf
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from huggingface_hub.errors import HfHubHTTPError
-
 from langchain_core.tools import tool
 from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.rate_limiters import InMemoryRateLimiter
 from langchain.agents import create_agent
 from langchain_community.utilities import WikipediaAPIWrapper, ArxivAPIWrapper
 from langchain_community.tools import DuckDuckGoSearchRun, ArxivQueryRun
-from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
+from langchain_openrouter import ChatOpenRouter
+from openrouter.errors import OpenRouterError
 
 
 # ============================================================
 # Config
 # ============================================================
 
-HF_TOKEN = os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN")
-if not HF_TOKEN:
-    raise ValueError("Missing Hugging Face token. Set HUGGINGFACEHUB_API_TOKEN or HF_TOKEN.")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+if not OPENROUTER_API_KEY:
+    raise ValueError(
+        "Missing OpenRouter key. Create a free one at https://openrouter.ai/keys "
+        "and set it as OPENROUTER_API_KEY."
+    )
 
-MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "1024"))
+# Reasoning models spend part of this budget on thinking before they answer
+MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "4096"))
 CHART_DIR = "charts"
 os.makedirs(CHART_DIR, exist_ok=True)
 
-MODEL_OPTIONS = [
-    # Meta / Llama
-    "meta-llama/Llama-3.1-8B-Instruct",
-    "meta-llama/Llama-3.3-70B-Instruct",
-
-    # OpenAI
-    "openai/gpt-oss-20b",
-    "openai/gpt-oss-120b",
-
-    # Qwen
-    "Qwen/Qwen3-VL-8B-Instruct",
-    "Qwen/Qwen2.5-7B-Instruct",
-    "Qwen/Qwen3-8B",
-    "Qwen/Qwen3-32B",
-
-    # Baidu
-    "baidu/ERNIE-4.5-21B-A3B-PT",
-
-    # DeepSeek
-    "deepseek-ai/DeepSeek-R1",
-    "deepseek-ai/DeepSeek-V3-0324",
-
-    # GLM
-    "zai-org/GLM-5",
-    "zai-org/GLM-4.7",
-    "zai-org/GLM-4.6",
-    "zai-org/GLM-4.5",
-
-    # MiniMax / Kimi
-    "MiniMaxAI/MiniMax-M2.5",
-    "moonshotai/Kimi-K2.5",
-    "moonshotai/Kimi-K2-Instruct-0905",
-]
-
-DEFAULT_MODEL_ID = "openai/gpt-oss-20b"
-
-MODEL_NOTES = {
-    "meta-llama/Llama-3.1-8B-Instruct": "Provider model. May require gated access depending on your token.",
-    "meta-llama/Llama-3.3-70B-Instruct": "Large provider model. Likely slower and may hit rate limits.",
-    "openai/gpt-oss-20b": "Provider model. Good showcase option if available in your enabled providers.",
-    "openai/gpt-oss-120b": "Large provider model. May call tools but sometimes fail to return final text.",
-    "Qwen/Qwen3-VL-8B-Instruct": "Vision-language model. In this text-only UI it behaves as text-only.",
-    "Qwen/Qwen2.5-7B-Instruct": "Provider model. Usually a safer text-only fallback.",
-    "Qwen/Qwen3-8B": "Provider model. Availability depends on enabled providers.",
-    "Qwen/Qwen3-32B": "Large provider model. Availability depends on enabled providers.",
-    "baidu/ERNIE-4.5-21B-A3B-PT": "Provider model. Availability depends on enabled providers.",
-    "deepseek-ai/DeepSeek-R1": "Provider model. Availability depends on enabled providers.",
-    "deepseek-ai/DeepSeek-V3-0324": "Provider model. Availability depends on enabled providers.",
-    "zai-org/GLM-5": "Provider model. Availability depends on enabled providers.",
-    "zai-org/GLM-4.7": "Provider model. Availability depends on enabled providers.",
-    "zai-org/GLM-4.6": "Provider model. Availability depends on enabled providers.",
-    "zai-org/GLM-4.5": "Provider model. Availability depends on enabled providers.",
-    "MiniMaxAI/MiniMax-M2.5": "Provider model. Availability depends on enabled providers.",
-    "moonshotai/Kimi-K2.5": "Provider model. Availability depends on enabled providers.",
-    "moonshotai/Kimi-K2-Instruct-0905": "Provider model. Availability depends on enabled providers.",
+# Only ids ending in ":free", which OpenRouter never charges for.
+# The first available model is the default.
+FREE_MODELS = {
+    "z-ai/glm-5.3:free": "Strong general model. Always reasons first, so replies take a little longer.",
+    "google/gemma-4-31b-it:free": "Good all-round model.",
+    "google/gemma-4-26b-a4b-it:free": "Smaller and faster Gemma.",
+    "nvidia/nemotron-3.5-super-vl:free": "Large model. NVIDIA logs prompts, so avoid confidential text.",
+    "nvidia/nemotron-3.5-lightning:free": "Fast model. NVIDIA logs prompts, so avoid confidential text.",
+    "prime-intellect/intellect-4:free": "Reasoning and agent model.",
+    "particle-ai/particle-1:free": "Built mainly for coding and agent tasks.",
 }
+
+
+def available_free_models() -> List[str]:
+    """The free models OpenRouter still offers, since free offers come and go."""
+    try:
+        response = requests.get("https://openrouter.ai/api/v1/models", timeout=10)
+        response.raise_for_status()
+        offered = {model["id"] for model in response.json()["data"]}
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        print(f"Could not check which free models are available: {exc}")
+        return list(FREE_MODELS)
+    return [model_id for model_id in FREE_MODELS if model_id in offered] or list(FREE_MODELS)
+
+
+MODEL_OPTIONS = available_free_models()
+DEFAULT_MODEL_ID = MODEL_OPTIONS[0]
+
+# OpenRouter allows 20 free calls a minute, counted across all free models
+FREE_RATE_LIMITER = InMemoryRateLimiter(requests_per_second=0.3, max_bucket_size=1)
 
 LLM_CACHE: Dict[Tuple[str, float], object] = {}
 AGENT_CACHE: Dict[Tuple[str, Tuple[str, ...]], object] = {}
@@ -174,15 +149,15 @@ def _build_research_adapters() -> List[ResearchToolAdapter]:
 # ============================================================
 
 def model_status_text(model_id: str) -> str:
-    note = MODEL_NOTES.get(model_id, "Provider model.")
+    note = FREE_MODELS.get(model_id, "Free model.")
     health = RUNTIME_HEALTH.get(model_id)
 
     if health == "ok":
         return note
     if health == "unavailable":
-        return note + " This model previously failed because no enabled provider supported it."
+        return note + " This model previously failed because OpenRouter no longer offers it."
     if health == "gated":
-        return note + " This model previously failed due to access restrictions."
+        return note + " This model previously failed because the OpenRouter key was not accepted."
     if health == "rate_limited":
         return note + " This model previously hit rate limiting."
     if health == "empty_final":
@@ -197,16 +172,16 @@ def build_provider_chat(model_id: str, temperature: float = 0.1):
     if cache_key in LLM_CACHE:
         return LLM_CACHE[cache_key]
 
-    llm = HuggingFaceEndpoint(
-        repo_id=model_id,
-        task="text-generation",
-        provider="auto",
-        huggingfacehub_api_token=HF_TOKEN,
-        max_new_tokens=MAX_NEW_TOKENS,
+    chat = ChatOpenRouter(
+        model=model_id,
+        api_key=OPENROUTER_API_KEY,
+        max_tokens=MAX_NEW_TOKENS,
         temperature=temperature,
-        timeout=120,
+        reasoning={"effort": "low"},
+        timeout=120_000,  # milliseconds
+        max_retries=1,
+        rate_limiter=FREE_RATE_LIMITER,
     )
-    chat = ChatHuggingFace(llm=llm)
     LLM_CACHE[cache_key] = chat
     return chat
 
@@ -1778,7 +1753,7 @@ def build_agent(model_id: str, selected_tool_names: List[str]):
         "Use stock tools for financial data. "
         "Generate charts when the user asks for trends or plots. "
         "If a needed tool is unavailable, say so plainly. "
-        f"You are currently running with provider-backed model='{model_id}'. "
+        f"You are currently running with model='{model_id}'. "
         "After using tools, always provide a final natural-language answer. "
         "Do not stop after only issuing a tool call. "
         "Be concise."
@@ -1798,24 +1773,27 @@ def build_agent(model_id: str, selected_tool_names: List[str]):
 # ============================================================
 
 def classify_backend_error(model_id: str, err: Exception) -> str:
-    text = str(err)
-
-    if isinstance(err, HfHubHTTPError):
-        if "model_not_supported" in text or "not supported by any provider" in text:
-            RUNTIME_HEALTH[model_id] = "unavailable"
-            return "This model exists on Hugging Face, but it is not supported by the provider route used by this app."
-        if "401" in text or "403" in text:
+    if isinstance(err, OpenRouterError):
+        if err.status_code in (401, 403):
             RUNTIME_HEALTH[model_id] = "gated"
-            return "This model is not accessible with the current Hugging Face token."
-        if "429" in text:
-            RUNTIME_HEALTH[model_id] = "rate_limited"
-            return "This model is being rate-limited right now. Try again shortly or switch model."
-        if "404" in text:
+            return "OpenRouter did not accept the request. Check the OPENROUTER_API_KEY secret."
+        if err.status_code == 404:
             RUNTIME_HEALTH[model_id] = "unavailable"
-            return "This model is not available on the current Hugging Face inference route."
+            return (
+                "OpenRouter has no free provider for this model right now. Choose another model, "
+                "or check that your OpenRouter privacy settings allow free models."
+            )
+        if err.status_code == 429:
+            RUNTIME_HEALTH[model_id] = "rate_limited"
+            if "per-day" in f"{err} {err.body}":
+                return (
+                    "Today's free OpenRouter calls are used up. They reset at midnight UTC, "
+                    "and switching model does not help."
+                )
+            return "This model is busy right now. Try again shortly or switch model."
 
         RUNTIME_HEALTH[model_id] = "error"
-        return f"Provider error: {err}"
+        return f"OpenRouter error {err.status_code}: {err}"
 
     RUNTIME_HEALTH[model_id] = "error"
     return f"Runtime error: {err}"
