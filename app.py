@@ -6,28 +6,28 @@ import warnings
 import traceback
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple, TypedDict
+from typing import Dict, Iterator, List, Optional, Tuple, TypedDict
 
 import requests
 from dotenv import load_dotenv
 
 from workflow_helpers import (
-    WorkflowConfig, DEFAULT_CONFIG,
+    WorkflowConfig,
     detect_output_format, detect_brevity_requirement,
     classify_task, task_needs_evidence,
-    QAResult, parse_structured_qa, QAIssue,
-    PlannerState, FailureRecord,
-    select_relevant_roles, identify_revision_targets,
-    compress_final_answer, strip_internal_noise,
+    parse_structured_qa, QAIssue,
+    select_relevant_roles,
     postprocess_format_fixes,
     get_synthesizer_format_instruction, get_qa_format_instruction,
     validate_output_format, format_violations_instruction,
-    parse_task_assumptions, format_assumptions_for_prompt,
-    ROLE_RELEVANCE,
     STRUCTURED_OUTPUT_SUFFIX,
-    StructuredContribution, parse_structured_contribution,
-    format_contributions_for_synthesizer, format_contributions_for_qa,
-    parse_used_contributions, check_expert_influence,
+    StructuredContribution,
+    format_contributions_for_qa,
+    check_expert_influence,
+)
+from discussion import (
+    Discussion, Participant,
+    choose_panel, frame_discussion, render_outcome, render_turn,
 )
 from evidence import (
     EvidenceResult, EvidenceItem,
@@ -129,7 +129,7 @@ MODEL_NOTES = {
     "moonshotai/Kimi-K2-Instruct-0905": "Provider model. Availability depends on enabled providers.",
 }
 
-LLM_CACHE: Dict[str, object] = {}
+LLM_CACHE: Dict[Tuple[str, float], object] = {}
 AGENT_CACHE: Dict[Tuple[str, Tuple[str, ...]], object] = {}
 RUNTIME_HEALTH: Dict[str, str] = {}
 
@@ -192,9 +192,10 @@ def model_status_text(model_id: str) -> str:
     return note
 
 
-def build_provider_chat(model_id: str):
-    if model_id in LLM_CACHE:
-        return LLM_CACHE[model_id]
+def build_provider_chat(model_id: str, temperature: float = 0.1):
+    cache_key = (model_id, temperature)
+    if cache_key in LLM_CACHE:
+        return LLM_CACHE[cache_key]
 
     llm = HuggingFaceEndpoint(
         repo_id=model_id,
@@ -202,11 +203,11 @@ def build_provider_chat(model_id: str):
         provider="auto",
         huggingfacehub_api_token=HF_TOKEN,
         max_new_tokens=MAX_NEW_TOKENS,
-        temperature=0.1,
+        temperature=temperature,
         timeout=120,
     )
     chat = ChatHuggingFace(llm=llm)
-    LLM_CACHE[model_id] = chat
+    LLM_CACHE[cache_key] = chat
     return chat
 
 
@@ -540,17 +541,11 @@ TOOL_NAMES = list(ALL_TOOLS.keys())
 # ============================================================
 # Multi-role workflow — supervisor-style orchestration
 # ============================================================
-# Architecture:
-#   Planner → ALL active Specialists (sequentially) → Synthesizer → QA Tester → Planner review
-#   The Planner breaks the task and picks a primary specialist.
-#   ALL active specialists then contribute their own perspective.
-#   The Synthesizer summarises every perspective, identifies common ground, and
-#   produces a single unified recommendation as the draft that goes to QA.
-#   If QA fails and retries remain, the Planner revises and loops again.
-#   If QA passes (or max retries are reached) the Planner approves a final answer.
+# Flow (see discussion.py):
+#   Planner opens → experts state ideas independently → experts challenge and
+#   answer each other → moderator proposes a conclusion → experts vote →
+#   moderator finalises → QA checks the answer
 # ============================================================
-
-MAX_REVISIONS = 3  # Maximum QA-driven revision cycles before accepting best attempt
 
 AGENT_ROLES = {
     "planner": "Planner",
@@ -615,65 +610,6 @@ class WorkflowState(TypedDict):
 
 
 # --- Role system prompts ---
-
-_PLANNER_SYSTEM_BASE = (
-    "You are the Planner in a strict planner–specialist–synthesizer–QA workflow.\n"
-    "Your ONLY job is to PLAN and DELEGATE. You do NOT write the answer.\n\n"
-    "Your responsibilities:\n"
-    "1. Break the user's task into clear subtasks.\n"
-    "2. Decide which specialist to call as the PRIMARY lead.\n"
-    "   IMPORTANT: Select the FEWEST roles necessary. Do NOT call all roles.\n"
-    "   Available specialists:\n"
-    "{specialist_list}"
-    "3. State clear success criteria.\n"
-    "4. Identify the required output format and brevity level.\n"
-    "5. Define shared assumptions that ALL specialists must use.\n"
-    "6. Write delegation instructions (what each specialist should focus on).\n\n"
-    "CRITICAL RULES:\n"
-    "- You MUST NOT write, draft, or suggest the final answer content.\n"
-    "- You MUST NOT include example answers, sample text, or draft responses.\n"
-    "- Your output is PLANNING ONLY: breakdown, role selection, criteria, guidance.\n"
-    "- The specialists will create the content. The Synthesizer will combine it.\n"
-    "- For simple questions, ONE specialist is enough.\n"
-    "- Never call persona/gimmick roles unless the user explicitly asks for them.\n"
-    "- Only select from the specialists listed above — no others are available.\n"
-    "- QA results are BINDING — if QA says FAIL, you MUST revise, never approve.\n\n"
-    "Respond in this exact format:\n"
-    "TASK BREAKDOWN:\n<subtask list — what needs to be addressed, NOT the answers>\n\n"
-    "TASK ASSUMPTIONS:\n<shared assumptions all specialists must use, e.g. cost model, "
-    "coverage rate, units, scope, time frame — one per line as 'key: value'>\n\n"
-    "ROLE TO CALL: <specialist name>\n\n"
-    "SUCCESS CRITERIA:\n<what a correct, complete answer looks like>\n\n"
-    "GUIDANCE FOR SPECIALIST:\n<delegation instructions — what to focus on, NOT answer content>"
-)
-
-
-def _build_planner_system(enabled_role_keys: List[str]) -> str:
-    """Build the planner system prompt with the actual enabled roles."""
-    role_descriptions = {
-        "creative": "'Creative Expert' (ideas, framing, wording, brainstorming)",
-        "technical": "'Technical Expert' (code, architecture, implementation)",
-        "research": "'Research Analyst' (information gathering, literature review, fact-finding)",
-        "security": "'Security Reviewer' (security analysis, vulnerability checks)",
-        "data_analyst": "'Data Analyst' (data analysis, statistics, patterns)",
-        "labour_union_rep": "'Labour Union Representative' (worker rights, fair wages)",
-        "ux_designer": "'UX Designer' (user needs, usability, accessibility)",
-        "lawyer": "'Lawyer' (legal compliance, liability, contracts)",
-        "mad_professor": "'Mad Professor' (wild ideas, provocative perspectives)",
-        "accountant": "'Accountant' (cost analysis, budgeting, financial review)",
-        "artist": "'Artist' (aesthetic vision, creative expression)",
-        "lazy_slacker": "'Lazy Slacker' (minimal effort, simple answers)",
-        "black_metal_fundamentalist": "'Black Metal Fundamentalist' (nihilistic perspective)",
-        "doris": "'Doris' (practical, no-nonsense perspective)",
-        "chairman_of_board": "'Chairman of the Board' (corporate strategy, governance)",
-        "maga_appointee": "'MAGA Appointee' (deregulation, America-first perspective)",
-    }
-    lines = []
-    for rk in enabled_role_keys:
-        desc = role_descriptions.get(rk, f"'{rk}'")
-        lines.append(f"   - {desc}\n")
-    specialist_list = "".join(lines) if lines else "   - (no specialists enabled)\n"
-    return _PLANNER_SYSTEM_BASE.format(specialist_list=specialist_list)
 
 _CREATIVE_SYSTEM = (
     "You are the Creative Expert in a multi-role AI workflow.\n"
@@ -743,25 +679,6 @@ _QA_SYSTEM = (
     "- FAIL if any substantive check fails.\n"
     "- PASS_WITH_WARNINGS if content is good but minor polish is needed.\n"
     "- PASS only if ALL checks pass with no issues at all.\n"
-)
-
-_PLANNER_REVIEW_SYSTEM = (
-    "You are the Planner reviewing QA feedback.\n"
-    "CRITICAL RULE: QA results are BINDING.\n"
-    "- If QA status is PASS or PASS_WITH_WARNINGS: approve the result.\n"
-    "- If QA status is FAIL: you MUST revise. You may NOT approve a FAIL result.\n"
-    "- If this is the final revision (max reached) and QA still FAIL:\n"
-    "  you must directly fix the QA issues in your response before approving.\n\n"
-    "If QA PASSED (or PASS_WITH_WARNINGS), respond with:\n"
-    "DECISION: APPROVED\n"
-    "FINAL ANSWER:\n<the approved output, reproduced in full>\n\n"
-    "If QA FAILED and revisions remain, respond with:\n"
-    "DECISION: REVISE\n"
-    "ROLE TO CALL: <specialist name>\n"
-    "REVISED INSTRUCTIONS:\n<specific fixes to address the QA issues>\n\n"
-    "If QA FAILED and this is the FINAL revision, respond with:\n"
-    "DECISION: APPROVED\n"
-    "FINAL ANSWER:\n<the output with QA issues directly corrected by you>"
 )
 
 _RESEARCH_SYSTEM = (
@@ -881,36 +798,6 @@ _BLACK_METAL_FUNDAMENTALIST_SYSTEM = (
     + STRUCTURED_OUTPUT_SUFFIX
 )
 
-_SYNTHESIZER_SYSTEM = (
-    "You are the Synthesizer in a strict planner–specialist–synthesizer–QA workflow.\n"
-    "You receive STRUCTURED EXPERT CONTRIBUTIONS and must produce the FINAL answer.\n\n"
-    "WORKFLOW CONTRACT:\n"
-    "- Experts have provided their domain-specific contributions as structured objects.\n"
-    "- You MUST build the final answer FROM these expert contributions.\n"
-    "- You MUST NOT simply paraphrase the Planner's plan or ignore expert inputs.\n"
-    "- Identify agreement, disagreement, and complementary points across experts.\n"
-    "- The final answer should reflect the substantive work of the experts.\n\n"
-    "CRITICAL RULES:\n"
-    "- Your output IS the final user-facing answer. It must directly answer the user's question.\n"
-    "- You MUST obey the requested output format strictly.\n"
-    "- Do NOT add sections like 'Perspectives Summary', 'Common Ground', 'Trade-offs',\n"
-    "  'Tensions', or any multi-section structure UNLESS the user explicitly requested\n"
-    "  a report or analysis.\n"
-    "- Do NOT include internal workflow information (role names, task breakdowns, etc.).\n"
-    "- Default to the SHORTEST adequate answer.\n"
-    "- EVIDENCE RULE: Prefer claims backed by retrieved evidence. If evidence is weak or\n"
-    "  absent, give a general answer. NEVER invent specific examples, citations, case\n"
-    "  studies, or statistics.\n\n"
-    "OUTPUT FORMAT:\n"
-    "First, output the final answer in the requested format.\n"
-    "Then, at the very end, output a USED_CONTRIBUTIONS JSON block showing which expert\n"
-    "contributions you actually used, wrapped in ```json fences:\n"
-    "```json\n"
-    '{"used_contributions": {"<role_key>": ["main_points[0]", "recommendations[1]"], ...}}\n'
-    "```\n"
-    "This traceability block is required — QA will verify expert influence."
-)
-
 _LABOUR_UNION_REP_SYSTEM = (
     "You are the Labour Union Representative in a multi-role AI workflow.\n"
     "You champion worker rights, fair wages, job security, safe working conditions, and collective bargaining.\n"
@@ -1007,80 +894,6 @@ def _llm_call(chat_model, system_prompt: str, user_content: str) -> str:
     return content_to_text(response.content)
 
 
-def _decide_role(text: str) -> str:
-    """Parse which specialist role the Planner wants to invoke.
-
-    Checks for the expected structured 'ROLE TO CALL:' format first,
-    then falls back to a word-boundary search.
-    Defaults to 'technical' when no clear signal is found.
-    """
-    # Prefer the explicit structured label produced by the Planner prompt
-    if "ROLE TO CALL: Creative Expert" in text:
-        return "creative"
-    if "ROLE TO CALL: Technical Expert" in text:
-        return "technical"
-    if "ROLE TO CALL: Research Analyst" in text:
-        return "research"
-    if "ROLE TO CALL: Security Reviewer" in text:
-        return "security"
-    if "ROLE TO CALL: Data Analyst" in text:
-        return "data_analyst"
-    if "ROLE TO CALL: Mad Professor" in text:
-        return "mad_professor"
-    if "ROLE TO CALL: Accountant" in text:
-        return "accountant"
-    if "ROLE TO CALL: Artist" in text:
-        return "artist"
-    if "ROLE TO CALL: Lazy Slacker" in text:
-        return "lazy_slacker"
-    if "ROLE TO CALL: Black Metal Fundamentalist" in text:
-        return "black_metal_fundamentalist"
-    if "ROLE TO CALL: Labour Union Representative" in text:
-        return "labour_union_rep"
-    if "ROLE TO CALL: UX Designer" in text:
-        return "ux_designer"
-    if "ROLE TO CALL: Doris" in text:
-        return "doris"
-    if "ROLE TO CALL: Chairman of the Board" in text:
-        return "chairman_of_board"
-    if "ROLE TO CALL: MAGA Appointee" in text:
-        return "maga_appointee"
-    if "ROLE TO CALL: Lawyer" in text:
-        return "lawyer"
-    # Fallback: word-boundary match
-    if re.search(r"\bcreative\b", text, re.IGNORECASE):
-        return "creative"
-    if re.search(r"\bresearch\b", text, re.IGNORECASE):
-        return "research"
-    if re.search(r"\bsecurity\b", text, re.IGNORECASE):
-        return "security"
-    if re.search(r"\bdata\s+analyst\b", text, re.IGNORECASE):
-        return "data_analyst"
-    if re.search(r"\bmad\s+professor\b", text, re.IGNORECASE):
-        return "mad_professor"
-    if re.search(r"\baccountant\b", text, re.IGNORECASE):
-        return "accountant"
-    if re.search(r"\bartist\b", text, re.IGNORECASE):
-        return "artist"
-    if re.search(r"\blazy\s+slacker\b", text, re.IGNORECASE):
-        return "lazy_slacker"
-    if re.search(r"\bblack\s+metal\b", text, re.IGNORECASE):
-        return "black_metal_fundamentalist"
-    if re.search(r"\blabour\s+union\b", text, re.IGNORECASE):
-        return "labour_union_rep"
-    if re.search(r"\bux\s+designer\b", text, re.IGNORECASE):
-        return "ux_designer"
-    if re.search(r"\bdoris\b", text, re.IGNORECASE):
-        return "doris"
-    if re.search(r"\bchairman\b", text, re.IGNORECASE):
-        return "chairman_of_board"
-    if re.search(r"\bmaga\b", text, re.IGNORECASE):
-        return "maga_appointee"
-    if re.search(r"\blawyer\b", text, re.IGNORECASE):
-        return "lawyer"
-    return "technical"
-
-
 def _qa_passed_check(qa_text: str) -> bool:
     """Return True only if the QA report contains an explicit PASS result.
 
@@ -1134,34 +947,6 @@ def _parse_qa_role_feedback(qa_text: str) -> Dict[str, str]:
 # --- Workflow step functions ---
 # Each step receives the shared state and an append-only trace list,
 # updates state in place, appends log lines, and returns updated state.
-
-def _step_plan(
-    chat_model, state: WorkflowState, trace: List[str],
-    enabled_role_keys: Optional[List[str]] = None,
-) -> WorkflowState:
-    """Planner: analyse the task, produce a plan, decide which specialist to call."""
-    trace.append("\n╔══ [PLANNER] Analysing task... ══╗")
-    fmt = state.get("output_format", "other")
-    brevity = state.get("brevity_requirement", "normal")
-    content = (
-        f"User request: {state['user_request']}\n"
-        f"Required output format: {fmt}\n"
-        f"Brevity requirement: {brevity}"
-    )
-    if state["revision_count"] > 0:
-        content += (
-            f"\n\nThis is revision {state['revision_count']} of {MAX_REVISIONS}."
-            f"\nPrevious QA report:\n{state['qa_report']}"
-            "\nAdjust the plan to address the QA issues."
-        )
-    planner_system = _build_planner_system(enabled_role_keys or [])
-    plan_text = _llm_call(chat_model, planner_system, content)
-    state["plan"] = plan_text
-    state["current_role"] = _decide_role(plan_text)
-    trace.append(plan_text)
-    trace.append(f"╚══ [PLANNER] → routing to: {state['current_role'].upper()} EXPERT ══╝")
-    return state
-
 
 def _step_creative(chat_model, state: WorkflowState, trace: List[str]) -> WorkflowState:
     """Creative Expert: brainstorm ideas and produce a recommended draft."""
@@ -1305,81 +1090,6 @@ def _step_qa(
         )
         trace.append(f"  ℹ QA issues: {issues_summary}")
     trace.append(f"╚══ [QA TESTER] Result: {result_label} ══╝")
-    return state
-
-
-def _step_planner_review(
-    chat_model, state: WorkflowState, trace: List[str],
-    is_final_revision: bool = False,
-) -> WorkflowState:
-    """Planner: review QA feedback and either approve or request revision.
-
-    QA-BINDING LOGIC (enforced in code, not just prompt):
-    - If QA passed → approve
-    - If QA failed and revisions remain → MUST revise (code blocks approval)
-    - If QA failed and max revisions reached → planner does final correction pass
-    """
-    trace.append("\n╔══ [PLANNER] Reviewing QA feedback... ══╗")
-
-    fmt = state.get("output_format", "other")
-    brevity = state.get("brevity_requirement", "normal")
-
-    content = (
-        f"User request: {state['user_request']}\n\n"
-        f"Required output format: {fmt}\n"
-        f"Brevity requirement: {brevity}\n\n"
-        f"Plan:\n{state['plan']}\n\n"
-        f"Current draft:\n{state['draft_output']}\n\n"
-        f"QA report:\n{state['qa_report']}"
-    )
-
-    if is_final_revision:
-        content += (
-            "\n\nThis is the FINAL revision. Max revisions reached. "
-            "You MUST directly fix all QA issues in your FINAL ANSWER now."
-        )
-
-    review = _llm_call(chat_model, _PLANNER_REVIEW_SYSTEM, content)
-    trace.append(review)
-
-    # QA-binding enforcement: code-level check prevents approving a FAIL
-    if state["qa_passed"]:
-        # QA passed — approve
-        parts = review.split("FINAL ANSWER:", 1)
-        if len(parts) > 1:
-            state["final_answer"] = parts[1].strip()
-        else:
-            state["final_answer"] = state["draft_output"]
-        trace.append("╚══ [PLANNER] → ✅ APPROVED ══╝")
-    elif is_final_revision:
-        # QA failed but max revisions reached — planner does final correction
-        parts = review.split("FINAL ANSWER:", 1)
-        if len(parts) > 1:
-            state["final_answer"] = parts[1].strip()
-        else:
-            # Planner didn't produce a corrected answer — use draft
-            state["final_answer"] = state["draft_output"]
-        trace.append("╚══ [PLANNER] → ✅ APPROVED (final revision, QA issues corrected) ══╝")
-    else:
-        # QA failed and revisions remain — MUST revise regardless of LLM output
-        # Even if the LLM says APPROVED, we override and force revision
-        if "DECISION: APPROVED" in review.upper():
-            trace.append("  ⚠ Planner tried to approve a FAIL result — overriding to REVISE (QA is binding)")
-
-        parts = review.split("REVISED INSTRUCTIONS:", 1)
-        if len(parts) > 1:
-            state["plan"] = parts[1].strip()
-        else:
-            trace.append("  ⚠ REVISED INSTRUCTIONS missing; using QA correction instruction.")
-            # Use QA's correction instruction if planner didn't provide one
-            qa_data = state.get("qa_structured")
-            if qa_data and qa_data.get("correction_instruction"):
-                state["plan"] = qa_data["correction_instruction"]
-
-        state["current_role"] = _decide_role(review)
-        trace.append(
-            f"╚══ [PLANNER] → 🔄 REVISE — routing to {state['current_role'].upper()} EXPERT ══╝"
-        )
     return state
 
 
@@ -1700,107 +1410,6 @@ def _step_lawyer(chat_model, state: WorkflowState, trace: List[str]) -> Workflow
     return state
 
 
-def _step_synthesize(
-    chat_model,
-    state: WorkflowState,
-    trace: List[str],
-    all_outputs: List[Tuple[str, str]],
-    evidence: Optional[EvidenceResult] = None,
-    structured_contributions: Optional[Dict[str, StructuredContribution]] = None,
-) -> WorkflowState:
-    """Synthesizer: produce the final user-facing answer from specialist contributions.
-
-    When structured_contributions are provided, the synthesizer receives indexed
-    contribution data and must produce a USED_CONTRIBUTIONS traceability block.
-    Obeys the detected output format and brevity requirement strictly.
-    If evidence is available, injects it so the synthesizer prefers grounded claims.
-    """
-    trace.append("\n╔══ [SYNTHESIZER] Producing final answer... ══╗")
-
-    # Build format-aware instructions
-    fmt = state.get("output_format", "other")
-    brevity = state.get("brevity_requirement", "normal")
-    format_instruction = get_synthesizer_format_instruction(fmt, brevity)
-
-    content = (
-        f"User request: {state['user_request']}\n\n"
-        f"REQUIRED OUTPUT FORMAT: {fmt}\n"
-        f"BREVITY: {brevity}\n\n"
-        f"{format_instruction}\n\n"
-    )
-
-    # Inject evidence context for the synthesizer
-    if evidence and evidence.has_evidence:
-        content += (
-            f"{format_evidence_for_prompt(evidence)}\n\n"
-        )
-
-    # Prefer structured contributions when available
-    if structured_contributions:
-        formatted = format_contributions_for_synthesizer(structured_contributions)
-        content += formatted
-    else:
-        # Fallback: raw specialist outputs
-        perspectives = []
-        for r_key, r_output in all_outputs:
-            r_label = AGENT_ROLES.get(r_key, r_key)
-            perspectives.append(f"=== {r_label} ===\n{r_output}")
-        content += f"Specialist contributions:\n\n" + "\n\n".join(perspectives)
-
-    text = _llm_call(chat_model, _SYNTHESIZER_SYSTEM, content)
-
-    # Parse used_contributions traceability from synthesizer output
-    used = parse_used_contributions(text)
-
-    # Normalize keys: LLMs write display names ("Technical Expert") but we need
-    # role keys ("technical") to match the structured_contributions dict.
-    label_to_key = {v: k for k, v in AGENT_ROLES.items()}
-    used = {label_to_key.get(k, k): v for k, v in used.items()}
-
-    state["used_contributions"] = used
-
-    # Strip the USED_CONTRIBUTIONS JSON block from the draft (user shouldn't see it)
-    draft = re.sub(
-        r"\n*USED_CONTRIBUTIONS:\s*```json.*?```",
-        "", text, flags=re.DOTALL,
-    ).strip()
-    # Also strip any standalone ```json block at the end that contains used_contributions
-    draft = re.sub(
-        r"\n*```json\s*\{[^}]*\"used_contributions\"[^}]*\}\s*```\s*$",
-        "", draft, flags=re.DOTALL,
-    ).strip()
-
-    state["synthesis_output"] = text
-    state["draft_output"] = draft
-    trace.append(draft[:500] + ("…" if len(draft) > 500 else ""))
-    if used:
-        used_count = sum(len(v) for v in used.values())
-        trace.append(f"  ℹ Traceability: {used_count} expert contribution(s) referenced")
-    trace.append("╚══ [SYNTHESIZER] Done ══╝")
-    return state
-
-
-# Mapping from role key → step function, used by the orchestration loop
-_SPECIALIST_STEPS = {
-    "creative": _step_creative,
-    "technical": _step_technical,
-    "research": _step_research,
-    "security": _step_security,
-    "data_analyst": _step_data_analyst,
-    "mad_professor": _step_mad_professor,
-    "accountant": _step_accountant,
-    "artist": _step_artist,
-    "lazy_slacker": _step_lazy_slacker,
-    "black_metal_fundamentalist": _step_black_metal_fundamentalist,
-    "labour_union_rep": _step_labour_union_rep,
-    "ux_designer": _step_ux_designer,
-    "doris": _step_doris,
-    "chairman_of_board": _step_chairman_of_board,
-    "maga_appointee": _step_maga_appointee,
-    "lawyer": _step_lawyer,
-}
-
-
 # --- Specialist role tools ---
 # These wrap the step functions as @tool so the Planner (or any LangChain agent)
 # can invoke specialists in a standard tool-use pattern.
@@ -1989,433 +1598,161 @@ def call_lawyer(task: str) -> str:
 
 # --- Orchestration loop ---
 
-def run_multi_role_workflow(
+# Higher than the default so that the experts do not all sound alike
+DEBATE_TEMPERATURE = 0.7
+
+_SPECIALIST_SYSTEMS = {
+    "creative": _CREATIVE_SYSTEM,
+    "technical": _TECHNICAL_SYSTEM,
+    "research": _RESEARCH_SYSTEM,
+    "security": _SECURITY_SYSTEM,
+    "data_analyst": _DATA_ANALYST_SYSTEM,
+    "mad_professor": _MAD_PROFESSOR_SYSTEM,
+    "accountant": _ACCOUNTANT_SYSTEM,
+    "artist": _ARTIST_SYSTEM,
+    "lazy_slacker": _LAZY_SLACKER_SYSTEM,
+    "black_metal_fundamentalist": _BLACK_METAL_FUNDAMENTALIST_SYSTEM,
+    "labour_union_rep": _LABOUR_UNION_REP_SYSTEM,
+    "ux_designer": _UX_DESIGNER_SYSTEM,
+    "doris": _DORIS_SYSTEM,
+    "chairman_of_board": _CHAIRMAN_SYSTEM,
+    "maga_appointee": _MAGA_APPOINTEE_SYSTEM,
+    "lawyer": _LAWYER_SYSTEM,
+}
+
+
+def _persona(role_key: str) -> str:
+    """The character part of a specialist prompt, without its report format."""
+    system = _SPECIALIST_SYSTEMS[role_key]
+    persona = system.split("Your job is to contribute your DOMAIN EXPERTISE", 1)[0]
+    return persona.replace(" in a multi-role AI workflow", "").strip()
+
+
+def run_discussion(
     message: str,
     model_id: str,
-    active_role_labels: Optional[List[str]] = None,
-    config: Optional[WorkflowConfig] = None,
-) -> Tuple[str, str]:
-    """Run the strict planner–specialist–synthesizer–QA workflow.
+    active_role_labels: List[str],
+    config: WorkflowConfig,
+    rounds: int = 2,
+) -> Iterator[Tuple[List[dict], str, str]]:
+    """Run the expert discussion, yielding after every turn.
 
-    Flow:
-      1. Classify task and detect output format / brevity.
-      2. Retrieve evidence via tool adapters (for factual tasks).
-      3. Planner analyses the task and picks a primary specialist.
-      4. Dynamic role selection filters to only relevant specialists.
-      5. Selected specialists run (research analyst gets evidence injected).
-      6. Synthesizer produces a format-aware, evidence-grounded answer.
-      7. QA validates against format, brevity, evidence, and correctness.
-      8. QA-BINDING: if FAIL, planner MUST revise. Code enforces this.
-      9. Targeted revisions with escalation on repeated failures.
-     10. Final answer is compressed and stripped of internal noise.
-
-    Args:
-        message: The user's task or request.
-        model_id: HuggingFace model ID to use.
-        active_role_labels: Display names of active agent roles.
-        config: WorkflowConfig controlling strict_mode, persona roles, etc.
-
-    Returns:
-        (final_answer, workflow_trace_text)
+    Yields:
+        (chat messages, conclusion in Markdown, details about the process)
     """
-    global _workflow_model_id
-    _workflow_model_id = model_id
-    chat_model = build_provider_chat(model_id)
-    if config is None:
-        config = DEFAULT_CONFIG
+    chat: List[dict] = [{"role": "user", "content": message}]
+    trace: List[str] = [f"Model: {model_id}"]
+    active_keys = [_ROLE_LABEL_TO_KEY[lbl] for lbl in active_role_labels if lbl in _ROLE_LABEL_TO_KEY]
+    experts = [k for k in AGENT_ROLES if k in active_keys and k in _SPECIALIST_SYSTEMS]
 
-    # Resolve active role keys from display labels
-    if active_role_labels is None:
-        active_role_labels = list(AGENT_ROLES.values())
-    active_keys = {_ROLE_LABEL_TO_KEY[lbl] for lbl in active_role_labels if lbl in _ROLE_LABEL_TO_KEY}
+    if len(experts) < 2:
+        yield chat, "A discussion needs at least two experts. Please enable more roles.", ""
+        return
 
-    all_specialist_keys = [
-        "creative", "technical", "research", "security", "data_analyst",
-        "mad_professor", "accountant", "artist", "lazy_slacker", "black_metal_fundamentalist",
-        "labour_union_rep", "ux_designer", "doris", "chairman_of_board", "maga_appointee", "lawyer",
-    ]
-    active_specialist_keys = [k for k in all_specialist_keys if k in active_keys]
+    moderator_model = build_provider_chat(model_id)
+    expert_model = build_provider_chat(model_id, temperature=DEBATE_TEMPERATURE)
 
-    planner_active = "planner" in active_keys
-    qa_active = "qa_tester" in active_keys
+    def ask_moderator(system: str, user: str) -> str:
+        return _llm_call(moderator_model, system, user)
 
-    if not active_specialist_keys:
-        return "No specialist agents are active. Please enable at least one specialist role.", ""
+    def ask_expert(system: str, user: str) -> str:
+        return _llm_call(expert_model, system, user)
 
-    # Step 1: Classify task, detect output format and brevity BEFORE any LLM calls
     task_category = classify_task(message)
     output_format = detect_output_format(message)
     brevity = detect_brevity_requirement(message)
-    needs_evidence = task_needs_evidence(task_category) and config.require_evidence_for_factual_claims
+    trace.append(f"Task category: {task_category}\nOutput format: {output_format}\nBrevity: {brevity}")
+    yield chat, "*The discussion is under way…*", "\n".join(trace)
 
-    # Initialise planner state — central working memory for the entire run
-    planner_state = PlannerState(
-        user_request=message,
-        task_category=task_category,
-        output_format=output_format,
-        brevity_requirement=brevity,
-        max_revisions=MAX_REVISIONS,
-    )
-    planner_state.record_event("init", f"category={task_category}, format={output_format}, brevity={brevity}")
-
-    state: WorkflowState = {
-        "user_request": message,
-        "plan": "",
-        "current_role": "",
-        "creative_output": "",
-        "technical_output": "",
-        "research_output": "",
-        "security_output": "",
-        "data_analyst_output": "",
-        "mad_professor_output": "",
-        "accountant_output": "",
-        "artist_output": "",
-        "lazy_slacker_output": "",
-        "black_metal_fundamentalist_output": "",
-        "labour_union_rep_output": "",
-        "ux_designer_output": "",
-        "doris_output": "",
-        "chairman_of_board_output": "",
-        "maga_appointee_output": "",
-        "lawyer_output": "",
-        "synthesis_output": "",
-        "draft_output": "",
-        "qa_report": "",
-        "qa_role_feedback": {},
-        "qa_passed": False,
-        "revision_count": 0,
-        "final_answer": "",
-        "output_format": output_format,
-        "brevity_requirement": brevity,
-        "qa_structured": None,
-        "task_assumptions": {},
-        "revision_instruction": "",
-        "structured_contributions": {},
-        "used_contributions": {},
-    }
-
-    trace: List[str] = [
-        "═══ MULTI-ROLE WORKFLOW STARTED ═══",
-        f"Model   : {model_id}",
-        f"Request : {message}",
-        f"Task category: {task_category}",
-        f"Output format: {output_format}",
-        f"Brevity: {brevity}",
-        f"Evidence required: {needs_evidence}",
-        f"Strict mode: {config.strict_mode}",
-        f"Allow persona roles: {config.allow_persona_roles}",
-        f"Max specialists per task: {config.max_specialists_per_task}",
-        f"Max revisions: {MAX_REVISIONS}",
-    ]
-
-    # Step 2: Retrieve evidence via tool adapters (for factual/comparison/analysis tasks)
+    # Evidence for factual questions, shared with the whole table
     evidence: Optional[EvidenceResult] = None
-    if needs_evidence:
+    needs_evidence = task_needs_evidence(task_category)
+    if needs_evidence and config.require_evidence_for_factual_claims:
         try:
-            adapters = _build_research_adapters()
             queries = extract_search_queries(message)
-            evidence = gather_evidence(queries, adapters)
-            planner_state.evidence = evidence.to_dict()
+            evidence = gather_evidence(queries, _build_research_adapters())
             trace.append(
-                f"\n[EVIDENCE RETRIEVAL] {len(evidence.results)} items retrieved "
+                f"\n[EVIDENCE] {len(evidence.results)} items retrieved "
                 f"(confidence: {evidence.confidence}) for queries: {queries}"
             )
-            planner_state.record_event("evidence", f"items={len(evidence.results)}, confidence={evidence.confidence}")
         except Exception as exc:
-            trace.append(f"\n[EVIDENCE RETRIEVAL] Tool error: {exc} — proceeding without evidence")
             evidence = EvidenceResult(query=message)
-            planner_state.record_event("evidence_error", str(exc))
+            trace.append(f"\n[EVIDENCE] Tool error: {exc}. Continuing without evidence.")
 
+    # The Planner opens the discussion and suggests who should take part
+    framing, requested = "", []
+    if "planner" in active_keys:
+        try:
+            framing, names = frame_discussion(
+                ask_moderator, message, [AGENT_ROLES[k] for k in experts]
+            )
+            requested = [_ROLE_LABEL_TO_KEY[n] for n in names]
+        except Exception as exc:
+            trace.append(f"\n[PLANNER] Could not open the discussion: {exc}")
+
+    max_size = config.max_specialists_per_task
+    if config.strict_mode:
+        relevant = select_relevant_roles(message, experts, config, task_category=task_category)
+        trace.append("\n" + relevant.format_trace(AGENT_ROLES))
+        include_research = needs_evidence and config.always_include_research_for_factual_tasks
+        panel = choose_panel(
+            experts, relevant, requested,
+            must_include=["research"] if include_research else [],
+            max_size=max_size, allow_personas=config.allow_persona_roles,
+        )
+    else:
+        panel = experts[:max(2, max_size)]
+    trace.append("\n[PANEL] " + ", ".join(AGENT_ROLES[k] for k in panel))
+
+    def review(answer: str) -> str:
+        """Check the finished answer. Returns what to correct, or an empty string."""
+        problems = []
+        violations = validate_output_format(answer, output_format, brevity)
+        if violations:
+            problems.append(format_violations_instruction(violations))
+            trace.append("\n[FORMAT] " + "; ".join(violations))
+        if "qa_tester" in active_keys:
+            state: WorkflowState = {
+                **_EMPTY_STATE_BASE, "user_request": message, "plan": framing or message,
+                "draft_output": answer, "output_format": output_format,
+                "brevity_requirement": brevity,
+            }
+            try:
+                state = _step_qa(moderator_model, state, trace, evidence=evidence)
+            except Exception as exc:
+                trace.append(f"\n[QA] Could not run: {exc}")
+            else:
+                qa = state["qa_structured"]
+                if not state["qa_passed"]:
+                    problems.append("\n".join(filter(None, [
+                        qa["reason"], *(i["message"] for i in qa["issues"]),
+                        qa["correction_instruction"],
+                    ])))
+        return "\n\n".join(filter(None, problems))
+
+    discussion = Discussion(
+        question=message,
+        participants=[Participant(k, AGENT_ROLES[k], _persona(k)) for k in panel],
+        ask_expert=ask_expert,
+        ask_moderator=ask_moderator,
+        rounds=rounds,
+        framing=framing,
+        evidence=format_evidence_for_prompt(evidence) if evidence else "",
+        format_instruction=get_synthesizer_format_instruction(output_format, brevity),
+        review=review,
+    )
     try:
-        if planner_active:
-            state = _step_plan(chat_model, state, trace,
-                               enabled_role_keys=active_specialist_keys)
-
-            # Parse shared task assumptions from planner output
-            assumptions = parse_task_assumptions(state["plan"])
-            if assumptions:
-                state["task_assumptions"] = assumptions
-                planner_state.task_assumptions = assumptions
-                trace.append(f"[ASSUMPTIONS] {len(assumptions)} shared assumption(s) set: "
-                             + ", ".join(f"{k}={v}" for k, v in assumptions.items()))
-        else:
-            state["current_role"] = active_specialist_keys[0]
-            state["plan"] = message
-            trace.append(
-                f"\n[Planner disabled] Auto-routing to: {state['current_role'].upper()}"
-            )
-
-        # Step 3: Dynamic, task-aware role selection
-        if config.strict_mode:
-            selected_roles = select_relevant_roles(
-                message, active_specialist_keys, config, task_category=task_category
-            )
-        else:
-            selected_roles = active_specialist_keys
-
-        # Ensure the planner's primary choice is included if it's active
-        primary_role = state["current_role"]
-        if primary_role in active_specialist_keys and primary_role not in selected_roles:
-            selected_roles.insert(0, primary_role)
-
-        # Enforce max_specialists_per_task (but don't drop auto-included research)
-        if len(selected_roles) > config.max_specialists_per_task:
-            # Keep research if it was auto-included for a factual task
-            if needs_evidence and "research" in selected_roles:
-                non_research = [r for r in selected_roles if r != "research"]
-                selected_roles = non_research[:config.max_specialists_per_task - 1] + ["research"]
-            else:
-                selected_roles = selected_roles[:config.max_specialists_per_task]
-
-        planner_state.selected_roles = selected_roles
-        trace.append(
-            f"\n[ROLE SELECTION] {len(selected_roles)} specialist(s) selected: "
-            + ", ".join(AGENT_ROLES.get(k, k) for k in selected_roles)
-        )
-        # Append detailed scoring trace when available
-        if hasattr(selected_roles, 'format_trace'):
-            trace.append(selected_roles.format_trace(AGENT_ROLES))
-
-        # Step 4: Run ALL selected specialists (initial run only)
-        if primary_role not in selected_roles:
-            primary_role = selected_roles[0]
-            state["current_role"] = primary_role
-
-        # Build assumptions context for specialist prompts
-        assumptions_ctx = format_assumptions_for_prompt(state.get("task_assumptions", {}))
-
-        def _run_specialist(role_key):
-            """Run a single specialist, injecting evidence and assumptions as needed."""
-            if role_key == "research" and evidence:
-                return _step_research(chat_model, state, trace, evidence=evidence)
-            step_fn = _SPECIALIST_STEPS.get(role_key, _step_technical)
-            # Inject shared assumptions into plan context for specialist
-            if assumptions_ctx and assumptions_ctx not in state["plan"]:
-                state["plan"] = state["plan"] + "\n\n" + assumptions_ctx
-            return step_fn(chat_model, state, trace)
-
-        # Run primary specialist
-        state = _run_specialist(primary_role)
-        primary_output = state["draft_output"]
-        planner_state.specialist_outputs[primary_role] = primary_output[:500]
-
-        # Parse structured contribution from specialist output
-        structured_contributions: Dict[str, StructuredContribution] = {}
-        contrib = parse_structured_contribution(
-            primary_output, AGENT_ROLES.get(primary_role, primary_role)
-        )
-        structured_contributions[primary_role] = contrib
-
-        all_outputs: List[Tuple[str, str]] = [(primary_role, primary_output)]
-        for specialist_role in selected_roles:
-            if specialist_role == primary_role:
-                continue
-            state = _run_specialist(specialist_role)
-            output = state["draft_output"]
-            all_outputs.append((specialist_role, output))
-            planner_state.specialist_outputs[specialist_role] = output[:500]
-            # Parse structured contribution
-            contrib = parse_structured_contribution(
-                output, AGENT_ROLES.get(specialist_role, specialist_role)
-            )
-            structured_contributions[specialist_role] = contrib
-
-        # Store structured contributions in state
-        state["structured_contributions"] = {
-            k: v.to_dict() for k, v in structured_contributions.items()
-        }
-        trace.append(
-            f"\n[CONTRIBUTIONS] {len(structured_contributions)} structured contribution(s) parsed"
-        )
-
-        # Step 5: Synthesize — format-aware, evidence-grounded, contribution-driven
-        state = _step_synthesize(chat_model, state, trace, all_outputs,
-                                 evidence=evidence,
-                                 structured_contributions=structured_contributions)
-
-        # Step 5b: Pre-QA format validation — catch structural violations early
-        fmt_violations = validate_output_format(
-            state["draft_output"], output_format, brevity
-        )
-        if fmt_violations:
-            trace.append(
-                "\n[FORMAT VALIDATION] Violations detected before QA:\n"
-                + "\n".join(f"  - {v}" for v in fmt_violations)
-            )
-            # Re-synthesize with explicit violation feedback
-            violation_instr = format_violations_instruction(fmt_violations)
-            state["plan"] = state["plan"] + "\n\n" + violation_instr
-            state = _step_synthesize(chat_model, state, trace, all_outputs,
-                                     evidence=evidence,
-                                     structured_contributions=structured_contributions)
-            planner_state.record_event("format_rewrite", "; ".join(fmt_violations))
-            trace.append("[FORMAT VALIDATION] Re-synthesized to fix format violations.")
-
-        # === QA-REVISION LOOP ===
-        # From here, only QA + planner review + targeted revision (no full specialist rerun)
-        while True:
-            # Step 6: QA validation (with evidence context)
-            if qa_active:
-                state = _step_qa(chat_model, state, trace, all_outputs,
-                                 evidence=evidence,
-                                 structured_contributions=structured_contributions)
-            else:
-                state["qa_passed"] = True
-                state["qa_report"] = "QA Tester is disabled — skipping quality review."
-                state["qa_structured"] = {"status": "PASS", "reason": "", "issues": [], "warnings": [], "correction_instruction": ""}
-                trace.append("\n[QA Tester disabled] Skipping quality review — auto-pass.")
-
-            # Update planner state
-            planner_state.current_draft = state["draft_output"]
-            qa_result = parse_structured_qa(state["qa_report"]) if qa_active else QAResult(status="PASS")
-            planner_state.qa_result = qa_result
-            planner_state.record_event("qa", f"status={qa_result.status}")
-
-            # Record failures into planner state for escalation tracking
-            if not qa_result.passed:
-                planner_state.record_failure(qa_result)
-
-            # Step 7: QA-BINDING planner review
-            if planner_active and qa_active:
-                is_final_revision = (state["revision_count"] + 1 >= MAX_REVISIONS) and not state["qa_passed"]
-                state = _step_planner_review(chat_model, state, trace, is_final_revision=is_final_revision)
-
-                if state["final_answer"]:
-                    planner_state.final_answer = state["final_answer"]
-                    trace.append("\n═══ WORKFLOW COMPLETE — APPROVED ═══")
-                    break
-
-                # QA failed and planner was forced to revise —
-                # store revision instruction reliably
-                revision_instr = ""
-                if "REVISED INSTRUCTIONS:" in state.get("plan", ""):
-                    revision_instr = state["plan"]
-                elif qa_result.correction_instruction:
-                    revision_instr = qa_result.correction_instruction
-                state["revision_instruction"] = revision_instr
-                planner_state.revision_instruction = revision_instr
-                planner_state.record_event("revision_instruction_stored",
-                                           revision_instr[:200] if revision_instr else "MISSING")
-
-                state["revision_count"] += 1
-                planner_state.revision_count = state["revision_count"]
-
-                if state["revision_count"] >= MAX_REVISIONS:
-                    # Max revisions — planner does final correction pass
-                    trace.append(
-                        f"\n═══ MAX REVISIONS ({MAX_REVISIONS}) — FINAL CORRECTION PASS ═══"
-                    )
-                    state = _step_planner_review(chat_model, state, trace, is_final_revision=True)
-                    if not state["final_answer"]:
-                        state["final_answer"] = state["draft_output"]
-                    planner_state.final_answer = state["final_answer"]
-                    trace.append("\n═══ WORKFLOW COMPLETE — MAX REVISIONS ═══")
-                    break
-
-                # Step 8: ESCALATION — check for repeated failures
-                escalation = planner_state.get_escalation_strategy()
-                if escalation != "none":
-                    trace.append(f"\n[ESCALATION] Strategy: {escalation}")
-                    planner_state.record_event("escalation", escalation)
-
-                    if escalation == "suppress_role":
-                        suppress = planner_state.get_roles_to_suppress()
-                        for role_label in suppress:
-                            role_key = _ROLE_LABEL_TO_KEY.get(role_label)
-                            if role_key and role_key in selected_roles:
-                                selected_roles.remove(role_key)
-                                trace.append(f"  ⚠ Suppressed role: {role_label} (repeated failures)")
-                        if not selected_roles:
-                            selected_roles = [primary_role]
-
-                    elif escalation == "rewrite_from_state":
-                        trace.append("  ⚠ Synthesizer will rewrite from state instead of reusing draft")
-                        state["draft_output"] = ""
-
-                    elif escalation == "narrow_scope":
-                        if len(selected_roles) > 1:
-                            selected_roles = [selected_roles[0]]
-                            trace.append(f"  ⚠ Narrowed to single specialist: {selected_roles[0]}")
-
-                # Step 9: TARGETED REVISIONS — only rerun the failing role(s)
-                revision_targets = identify_revision_targets(qa_result, _ROLE_LABEL_TO_KEY)
-                trace.append(
-                    f"\n═══ REVISION {state['revision_count']} / {MAX_REVISIONS} ═══\n"
-                    f"Targeted roles: {', '.join(revision_targets)}"
-                )
-                planner_state.record_event("revision", f"targets={revision_targets}")
-
-                # Only rerun the targeted specialists — NOT all specialists
-                rerun_specialists = [
-                    t for t in revision_targets
-                    if t in _SPECIALIST_STEPS and t in selected_roles
-                ]
-                rerun_synthesizer = "synthesizer" in revision_targets or bool(rerun_specialists)
-
-                if rerun_specialists:
-                    new_outputs = []
-                    for rk in rerun_specialists:
-                        state = _run_specialist(rk)
-                        new_outputs.append((rk, state["draft_output"]))
-                        planner_state.specialist_outputs[rk] = state["draft_output"][:500]
-                        # Re-parse structured contribution for rerun specialist
-                        contrib = parse_structured_contribution(
-                            state["draft_output"],
-                            AGENT_ROLES.get(rk, rk),
-                        )
-                        structured_contributions[rk] = contrib
-
-                    # Merge: replace updated roles, keep others unchanged
-                    updated_keys = {rk for rk, _ in new_outputs}
-                    all_outputs = [
-                        (rk, out) for rk, out in all_outputs if rk not in updated_keys
-                    ] + new_outputs
-
-                    # Update state with revised structured contributions
-                    state["structured_contributions"] = {
-                        k: v.to_dict() for k, v in structured_contributions.items()
-                    }
-
-                if rerun_synthesizer or rerun_specialists:
-                    state = _step_synthesize(chat_model, state, trace, all_outputs,
-                                             evidence=evidence,
-                                             structured_contributions=structured_contributions)
-
-                    # Post-revision format validation
-                    fmt_violations = validate_output_format(
-                        state["draft_output"], output_format, brevity
-                    )
-                    if fmt_violations:
-                        trace.append(
-                            "\n[FORMAT VALIDATION] Post-revision violations:\n"
-                            + "\n".join(f"  - {v}" for v in fmt_violations)
-                        )
-                        violation_instr = format_violations_instruction(fmt_violations)
-                        state["plan"] = state["plan"] + "\n\n" + violation_instr
-                        state = _step_synthesize(chat_model, state, trace, all_outputs,
-                                                 evidence=evidence,
-                                                 structured_contributions=structured_contributions)
-
-                # Loop back to QA — NOT back to specialists
-                continue
-
-            else:
-                # No Planner review loop — accept the draft
-                state["final_answer"] = state["draft_output"]
-                planner_state.final_answer = state["final_answer"]
-                trace.append("\n═══ WORKFLOW COMPLETE ═══")
-                break
-
+        for turn in discussion.run():
+            chat.append({"role": "assistant", "content": render_turn(turn)})
+            yield chat, "*The discussion is under way…*", "\n".join(trace)
     except Exception as exc:
         trace.append(f"\n[ERROR] {exc}\n{traceback.format_exc()}")
-        state["final_answer"] = state["draft_output"] or f"Workflow error: {exc}"
-
-    # Step 10: FINAL ANSWER COMPRESSION — strip noise, enforce format
-    raw_answer = state["final_answer"]
-    final_answer = compress_final_answer(raw_answer, output_format, brevity, message)
-    final_answer = strip_internal_noise(final_answer)
-
-    return final_answer, "\n".join(trace)
+        # Whatever was concluded before the failure is still worth showing
+        outcome = render_outcome(discussion)
+        failure = f"**The discussion stopped early.** {classify_backend_error(model_id, exc)}"
+        yield chat, f"{failure}\n\n{outcome}".strip(), "\n".join(trace)
+        return
+    yield chat, render_outcome(discussion), "\n".join(trace)
 
 
 # ============================================================
@@ -2660,11 +1997,14 @@ with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
         # ── Tab 1: Agent discussion demo ────────────────────────────────────
         with gr.Tab("Agent discussion demo"):
             gr.Markdown(
-                "## Strict Planner–Specialist–Synthesizer–QA Workflow\n"
-                "**Planner** → **Selected Specialists** → **Synthesizer** → **QA** → **Planner review**\n\n"
-                "The Planner analyses the task, selects only relevant specialists, and enforces QA as binding. "
-                f"If QA fails, targeted revisions loop up to **{MAX_REVISIONS}** times.\n\n"
-                "Use the checkboxes on the right to enable/disable agent roles and configure workflow settings."
+                "## Expert discussion\n"
+                "1. **Ideas:** each expert commits to a position without hearing the others.\n"
+                "2. **Debate:** the experts challenge each other's claims, and answer by holding, "
+                "adjusting or conceding their position.\n"
+                "3. **Conclusion:** a neutral moderator decides on the strength of the arguments, "
+                "the experts vote, and remaining disagreement is stated openly.\n\n"
+                "If you tick no more experts than the maximum, all of them take part. "
+                "Otherwise the most relevant ones are chosen."
             )
 
             with gr.Row():
@@ -2679,8 +2019,8 @@ with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
                     wf_input = gr.Textbox(
                         label="Question",
                         placeholder=(
-                            "Describe what you want the multi-role team to work on…\n"
-                            "e.g. 'Write a short blog post about the benefits of open-source AI'"
+                            "What should the experts discuss and decide?\n"
+                            "e.g. 'Should our company move to a four-day work week?'"
                         ),
                         lines=3,
                     )
@@ -2692,6 +2032,9 @@ with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
                         value=list(AGENT_ROLES.values()),
                         label="Team",
                     )
+                    debate_rounds_slider = gr.Slider(
+                        minimum=1, maximum=3, step=1, value=2, label="Debate rounds",
+                    )
                     with gr.Accordion("Workflow Settings", open=False):
                         strict_mode_toggle = gr.Checkbox(
                             value=True, label="Strict mode (select only relevant roles)"
@@ -2700,8 +2043,8 @@ with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
                             value=False, label="Allow persona/gimmick roles"
                         )
                         max_specialists_slider = gr.Slider(
-                            minimum=1, maximum=8, step=1, value=3,
-                            label="Max specialists per task"
+                            minimum=2, maximum=8, step=1, value=4,
+                            label="Max experts in the discussion"
                         )
                         require_evidence_toggle = gr.Checkbox(
                             value=True, label="Require evidence for factual claims"
@@ -2711,57 +2054,47 @@ with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
                         )
 
             with gr.Row():
-                with gr.Column(scale=2):
-                    wf_answer = gr.Textbox(
-                        label="\u2705 Conclusion (Planner approved)",
-                        lines=14,
-                        interactive=False,
-                    )
                 with gr.Column(scale=3):
-                    wf_trace = gr.Textbox(
-                        label="Decision process insight",
-                        lines=28,
-                        interactive=False,
+                    wf_chat = gr.Chatbot(
+                        label="Discussion", type="messages", height=640, group_consecutive_messages=False,
                     )
+                with gr.Column(scale=2):
+                    gr.Markdown("### Conclusion")
+                    wf_answer = gr.Markdown()
+
+            with gr.Accordion("Decision process insight", open=False):
+                wf_trace = gr.Textbox(show_label=False, lines=20, interactive=False)
 
             def _run_workflow_ui(
-                message: str, model_id: str, role_labels: List[str],
+                message: str, model_id: str, role_labels: List[str], rounds: int,
                 strict_mode: bool, allow_persona: bool, max_specialists: int,
                 require_evidence: bool, auto_research: bool,
-            ) -> Tuple[str, str]:
-                """Gradio handler: validate input, run the workflow, return outputs."""
+            ) -> Iterator[Tuple[List[dict], str, str]]:
+                """Gradio handler: validate input and stream the discussion."""
                 if not message or not message.strip():
-                    return "No input provided.", ""
+                    yield [], "No input provided.", ""
+                    return
+                config = WorkflowConfig(
+                    strict_mode=strict_mode,
+                    allow_persona_roles=allow_persona,
+                    max_specialists_per_task=int(max_specialists),
+                    require_evidence_for_factual_claims=require_evidence,
+                    always_include_research_for_factual_tasks=auto_research,
+                )
                 try:
-                    config = WorkflowConfig(
-                        strict_mode=strict_mode,
-                        allow_persona_roles=allow_persona,
-                        max_specialists_per_task=int(max_specialists),
-                        require_evidence_for_factual_claims=require_evidence,
-                        always_include_research_for_factual_tasks=auto_research,
+                    yield from run_discussion(
+                        message.strip(), model_id, role_labels, config, rounds=int(rounds)
                     )
-                    final_answer, trace = run_multi_role_workflow(
-                        message.strip(), model_id, role_labels, config=config
-                    )
-                    return final_answer, trace
                 except Exception as exc:
-                    return f"Workflow error: {exc}", traceback.format_exc()
+                    yield [], f"Workflow error: {exc}", traceback.format_exc()
 
-            wf_submit_btn.click(
+            gr.on(
+                triggers=[wf_submit_btn.click, wf_input.submit],
                 fn=_run_workflow_ui,
-                inputs=[wf_input, wf_model_dropdown, active_agents,
+                inputs=[wf_input, wf_model_dropdown, active_agents, debate_rounds_slider,
                         strict_mode_toggle, allow_persona_toggle, max_specialists_slider,
                         require_evidence_toggle, auto_research_toggle],
-                outputs=[wf_answer, wf_trace],
-                show_api=False,
-            )
-
-            wf_input.submit(
-                fn=_run_workflow_ui,
-                inputs=[wf_input, wf_model_dropdown, active_agents,
-                        strict_mode_toggle, allow_persona_toggle, max_specialists_slider,
-                        require_evidence_toggle, auto_research_toggle],
-                outputs=[wf_answer, wf_trace],
+                outputs=[wf_chat, wf_answer, wf_trace],
                 show_api=False,
             )
 
