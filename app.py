@@ -1989,7 +1989,7 @@ def run_agent(message, history, selected_tools, model_id, client_ip: str = ""):
 
 with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
     gr.Markdown(
-        "# Catos agent and tools playground\n"
+        "# AI multiagent discussion panel\n"
     )
 
     with gr.Tabs():
