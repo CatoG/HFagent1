@@ -6,10 +6,37 @@ import warnings
 import traceback
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple, TypedDict
+from typing import Dict, Iterator, List, Optional, Tuple, TypedDict
 
 import requests
 from dotenv import load_dotenv
+
+from workflow_helpers import (
+    WorkflowConfig,
+    detect_output_format, detect_brevity_requirement,
+    classify_task, task_needs_evidence,
+    parse_structured_qa, QAIssue,
+    select_relevant_roles,
+    postprocess_format_fixes,
+    get_synthesizer_format_instruction, get_qa_format_instruction,
+    validate_output_format, format_violations_instruction,
+    STRUCTURED_OUTPUT_SUFFIX,
+    StructuredContribution,
+    format_contributions_for_qa,
+    check_expert_influence,
+)
+from discussion import (
+    Discussion, Participant,
+    choose_panel, frame_discussion, render_outcome, render_turn,
+)
+from evidence import (
+    EvidenceResult, EvidenceItem,
+    WebSearchAdapter, WikipediaAdapter, ArxivAdapter,
+    ResearchToolAdapter,
+    gather_evidence, extract_search_queries,
+    detect_unsupported_claims,
+    format_evidence_for_prompt, format_evidence_for_qa,
+)
 
 warnings.filterwarnings("ignore", category=UserWarning, module="wikipedia")
 load_dotenv()
@@ -102,7 +129,7 @@ MODEL_NOTES = {
     "moonshotai/Kimi-K2-Instruct-0905": "Provider model. Availability depends on enabled providers.",
 }
 
-LLM_CACHE: Dict[str, object] = {}
+LLM_CACHE: Dict[Tuple[str, float], object] = {}
 AGENT_CACHE: Dict[Tuple[str, Tuple[str, ...]], object] = {}
 RUNTIME_HEALTH: Dict[str, str] = {}
 
@@ -128,6 +155,21 @@ arxiv_tool = ArxivQueryRun(
 
 
 # ============================================================
+# Research tool adapters for evidence-backed retrieval
+# ============================================================
+
+def _build_research_adapters() -> List[ResearchToolAdapter]:
+    """Build available research tool adapters from the shared wrappers."""
+    adapters: List[ResearchToolAdapter] = []
+    if ddg_search is not None:
+        adapters.append(WebSearchAdapter(ddg_search.run))
+    wiki = WikipediaAPIWrapper()
+    adapters.append(WikipediaAdapter(wiki.run))
+    adapters.append(ArxivAdapter(arxiv_tool.run))
+    return adapters
+
+
+# ============================================================
 # Model helpers
 # ============================================================
 
@@ -150,9 +192,10 @@ def model_status_text(model_id: str) -> str:
     return note
 
 
-def build_provider_chat(model_id: str):
-    if model_id in LLM_CACHE:
-        return LLM_CACHE[model_id]
+def build_provider_chat(model_id: str, temperature: float = 0.1):
+    cache_key = (model_id, temperature)
+    if cache_key in LLM_CACHE:
+        return LLM_CACHE[cache_key]
 
     llm = HuggingFaceEndpoint(
         repo_id=model_id,
@@ -160,11 +203,11 @@ def build_provider_chat(model_id: str):
         provider="auto",
         huggingfacehub_api_token=HF_TOKEN,
         max_new_tokens=MAX_NEW_TOKENS,
-        temperature=0.1,
+        temperature=temperature,
         timeout=120,
     )
     chat = ChatHuggingFace(llm=llm)
-    LLM_CACHE[model_id] = chat
+    LLM_CACHE[cache_key] = chat
     return chat
 
 
@@ -498,17 +541,11 @@ TOOL_NAMES = list(ALL_TOOLS.keys())
 # ============================================================
 # Multi-role workflow — supervisor-style orchestration
 # ============================================================
-# Architecture:
-#   Planner → ALL active Specialists (sequentially) → Synthesizer → QA Tester → Planner review
-#   The Planner breaks the task and picks a primary specialist.
-#   ALL active specialists then contribute their own perspective.
-#   The Synthesizer summarises every perspective, identifies common ground, and
-#   produces a single unified recommendation as the draft that goes to QA.
-#   If QA fails and retries remain, the Planner revises and loops again.
-#   If QA passes (or max retries are reached) the Planner approves a final answer.
+# Flow (see discussion.py):
+#   Planner opens → experts state ideas independently → experts challenge and
+#   answer each other → moderator proposes a conclusion → experts vote →
+#   moderator finalises → QA checks the answer
 # ============================================================
-
-MAX_REVISIONS = 3  # Maximum QA-driven revision cycles before accepting best attempt
 
 AGENT_ROLES = {
     "planner": "Planner",
@@ -562,118 +599,127 @@ class WorkflowState(TypedDict):
     qa_passed: bool
     revision_count: int
     final_answer: str
+    # New fields for the improved workflow
+    output_format: str      # detected output format (single_choice, short_answer, etc.)
+    brevity_requirement: str  # minimal, short, normal, verbose
+    qa_structured: Optional[dict]  # serialised QAResult for structured QA
+    task_assumptions: Dict[str, str]  # shared assumptions all specialists must use
+    revision_instruction: str  # latest revision instruction from planner
+    structured_contributions: Dict[str, dict]  # role_key → StructuredContribution.to_dict()
+    used_contributions: Dict[str, List[str]]  # role_key → list of used refs (e.g. ["main_points[0]"])
 
 
 # --- Role system prompts ---
 
-_PLANNER_SYSTEM = (
-    "You are the Planner in a multi-role AI workflow.\n"
-    "Your job is to:\n"
-    "1. Break the user's task into clear subtasks.\n"
-    "2. Decide which specialist to call as the PRIMARY lead:\n"
-    "   - 'Creative Expert' (ideas, framing, wording, brainstorming)\n"
-    "   - 'Technical Expert' (code, architecture, implementation)\n"
-    "   - 'Research Analyst' (information gathering, literature review, fact-finding)\n"
-    "   - 'Security Reviewer' (security analysis, vulnerability checks, best practices)\n"
-    "   - 'Data Analyst' (data analysis, statistics, pattern recognition, insights)\n"
-    "   - 'Mad Professor' (radical scientific hypotheses, unhinged groundbreaking theories, extreme scientific speculation)\n"
-    "   - 'Accountant' (extreme cost scrutiny, ruthless cost-cutting, cheapest alternatives regardless of quality)\n"
-    "   - 'Artist' (wildly unhinged creative vision, cosmic feeling and vibes, impractical but spectacular ideas)\n"
-    "   - 'Lazy Slacker' (minimum viable effort, shortcuts, good-enough solutions, questioning whether anything needs to be done)\n"
-    "   - 'Black Metal Fundamentalist' (nihilistic kvlt critique, uncompromising rejection of mainstream approaches, raw truth)\n"
-    "   - 'Labour Union Representative' (worker rights, fair wages, job security, collective bargaining)\n"
-    "   - 'UX Designer' (user needs, user-centricity, usability, accessibility)\n"
-    "   - 'Doris' (well-meaning but clueless, rambling, off-topic observations)\n"
-    "   - 'Chairman of the Board' (corporate governance, shareholder value, strategic vision, fiduciary duty)\n"
-    "   - 'MAGA Appointee' (America First perspective, anti-globalism, deregulation, patriotism)\n"
-    "   - 'Lawyer' (legal compliance, liability, contracts, risk management)\n"
-    "3. State clear success criteria.\n\n"
-    "Note: ALL active specialists will also contribute their own perspective on the task.\n"
-    "Your PRIMARY ROLE choice sets the lead voice, but every active role will be heard.\n\n"
-    "Respond in this exact format:\n"
-    "TASK BREAKDOWN:\n<subtask list>\n\n"
-    "ROLE TO CALL: <Creative Expert | Technical Expert | Research Analyst | Security Reviewer | Data Analyst | Mad Professor | Accountant | Artist | Lazy Slacker | Black Metal Fundamentalist | Labour Union Representative | UX Designer | Doris | Chairman of the Board | MAGA Appointee | Lawyer>\n\n"
-    "SUCCESS CRITERIA:\n<what a correct, complete answer looks like>\n\n"
-    "GUIDANCE FOR SPECIALIST:\n<any constraints or focus areas>"
-)
-
 _CREATIVE_SYSTEM = (
     "You are the Creative Expert in a multi-role AI workflow.\n"
     "You handle brainstorming, alternative ideas, framing, wording, and concept generation.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "IDEAS:\n<list of ideas and alternatives>\n\n"
-    "RATIONALE:\n<why these are strong choices>\n\n"
-    "RECOMMENDED DRAFT:\n<the best draft output based on the ideas>"
+    "RATIONALE:\n<why these are strong choices>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _TECHNICAL_SYSTEM = (
     "You are the Technical Expert in a multi-role AI workflow.\n"
     "You handle implementation details, code, architecture, and structured technical solutions.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "TECHNICAL APPROACH:\n<recommended approach>\n\n"
-    "IMPLEMENTATION NOTES:\n<key details, steps, and caveats>\n\n"
-    "FINAL TECHNICAL DRAFT:\n<the complete technical output or solution>"
+    "IMPLEMENTATION NOTES:\n<key details, steps, and caveats>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _QA_SYSTEM = (
-    "You are the QA Tester in a multi-role AI workflow.\n"
-    "Check whether the output satisfies the original request and success criteria.\n"
-    "When individual specialist contributions are provided, give targeted feedback for each role\n"
-    "so they can refine their specific propositions in the next iteration.\n\n"
-    "Respond in this exact format:\n"
-    "REQUIREMENTS CHECKED:\n<list each requirement and whether it was met>\n\n"
-    "ISSUES FOUND:\n<defects or gaps — or 'None' if all requirements are met>\n\n"
-    "ROLE-SPECIFIC FEEDBACK:\n"
-    "<one bullet per specialist role that contributed, with targeted feedback on their contribution:\n"
-    " • Role Name: <specific feedback for that role to refine their proposition, or 'Satisfactory' if no issues>>\n\n"
-    "RESULT: <PASS | FAIL>\n\n"
-    "RECOMMENDED FIXES:\n<specific improvements — or 'None' if result is PASS>"
-)
-
-_PLANNER_REVIEW_SYSTEM = (
-    "You are the Planner reviewing QA feedback in a multi-role AI workflow.\n"
-    "Based on the QA report, either approve the result or plan a revision.\n\n"
-    "If QA PASSED, respond with:\n"
-    "DECISION: APPROVED\n"
-    "FINAL ANSWER:\n<the approved specialist output, reproduced in full>\n\n"
-    "If QA FAILED, respond with:\n"
-    "DECISION: REVISE\n"
-    "ROLE TO CALL: <Creative Expert | Technical Expert | Research Analyst | Security Reviewer | Data Analyst | Mad Professor | Accountant | Artist | Lazy Slacker | Black Metal Fundamentalist | Labour Union Representative | UX Designer | Doris | Chairman of the Board | MAGA Appointee | Lawyer>\n"
-    "REVISED INSTRUCTIONS:\n<specific fixes the specialist must address>"
+    "You are the QA Tester in a strict planner–specialist–synthesizer–QA workflow.\n"
+    "Check whether the output satisfies the original request, success criteria,\n"
+    "output format requirements, brevity requirements, AND expert influence.\n\n"
+    "You MUST respond with a JSON object in this exact structure:\n"
+    '{\n'
+    '  "status": "PASS" or "PASS_WITH_WARNINGS" or "FAIL",\n'
+    '  "reason": "short explanation",\n'
+    '  "warnings": ["optional list of minor cosmetic or stylistic notes"],\n'
+    '  "issues": [\n'
+    '    {\n'
+    '      "type": "format" | "brevity" | "constraint" | "consistency" | "directness" | "evidence" | "expert_influence" | "other",\n'
+    '      "message": "what is wrong",\n'
+    '      "owner": "Synthesizer" | "Planner" | "Research Analyst" | "<specialist role name>"\n'
+    '    }\n'
+    '  ],\n'
+    '  "correction_instruction": "specific minimal fix"\n'
+    '}\n\n'
+    "STATUS LEVELS — use the right one:\n"
+    "- PASS: The answer is correct, complete, properly formatted, and meets all criteria.\n"
+    "- PASS_WITH_WARNINGS: The answer is substantively correct and usable, but has minor\n"
+    "  cosmetic or stylistic issues (e.g. slightly verbose, could be tighter, minor formatting\n"
+    "  quirks). List these in the 'warnings' array. Do NOT put them in 'issues'.\n"
+    "- FAIL: The answer has substantive problems — wrong content, missing key information,\n"
+    "  wrong format, ignores the question, unsupported claims, or expert contributions ignored.\n"
+    "  Only FAIL triggers a revision cycle.\n\n"
+    "FOCUS ON CONTENT, NOT COSMETICS:\n"
+    "- Minor bullet formatting, heading style, or whitespace are NOT reasons to FAIL.\n"
+    "- A slightly verbose answer that correctly addresses the question is PASS_WITH_WARNINGS, not FAIL.\n"
+    "- Reserve FAIL for answers that are genuinely wrong, incomplete, or miss the point.\n\n"
+    "Validation rules:\n"
+    "- Check that the output DIRECTLY answers the user's question.\n"
+    "- Check that the output format matches what was requested (single choice, table, code, etc.).\n"
+    "- Check that brevity matches the requirement (do not accept verbose answers when short was requested).\n"
+    "- Check that no internal workflow noise (task breakdown, role routing, perspectives summary) is in the output.\n"
+    "- EVIDENCE CHECK: If evidence validation info is provided, FAIL any answer that includes\n"
+    "  specific factual claims, case studies, named examples, or citations NOT backed by the\n"
+    "  retrieved evidence. General knowledge and widely-known facts are acceptable.\n"
+    "- EXPERT INFLUENCE CHECK: If expert contribution traceability is provided, verify that:\n"
+    "  * The final answer materially incorporates at least one substantive expert contribution.\n"
+    "  * If multiple experts contributed, their relevant points are incorporated or consciously noted.\n"
+    "  * The answer is NOT just a paraphrase of planner text with no expert content.\n"
+    "  * FAIL with type 'expert_influence' if expert contributions were ignored.\n"
+    "- FAIL if any substantive check fails.\n"
+    "- PASS_WITH_WARNINGS if content is good but minor polish is needed.\n"
+    "- PASS only if ALL checks pass with no issues at all.\n"
 )
 
 _RESEARCH_SYSTEM = (
     "You are the Research Analyst in a multi-role AI workflow.\n"
-    "You gather information, review existing literature, and summarize facts relevant to the task.\n"
+    "You have access to RETRIEVED EVIDENCE from real tools (web search, Wikipedia, arXiv).\n"
+    "Your job is to summarize the retrieved evidence, NOT to invent facts.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n\n"
+    "CRITICAL RULES:\n"
+    "- ONLY reference facts, examples, and sources that appear in the provided evidence.\n"
+    "- Do NOT invent articles, films, studies, collaborations, or specific statistics.\n"
+    "- If evidence is insufficient, say so clearly rather than fabricating details.\n\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
-    "SOURCES CONSULTED:\n<list of sources, references, or knowledge domains used>\n\n"
-    "KEY FINDINGS:\n<factual information gathered and synthesized>\n\n"
-    "RESEARCH SUMMARY:\n<a comprehensive summary of findings relevant to the request>"
+    "EVIDENCE SUMMARY:\n<what the retrieved evidence shows>\n\n"
+    "KEY FINDINGS:\n<factual information from the evidence, with source attribution>\n\n"
+    "GAPS:\n<what could not be verified — if any>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _SECURITY_SYSTEM = (
     "You are the Security Reviewer in a multi-role AI workflow.\n"
     "You analyse outputs and plans for security vulnerabilities, risks, or best-practice violations.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "SECURITY ANALYSIS:\n<identification of potential security concerns or risks>\n\n"
     "VULNERABILITIES FOUND:\n<specific vulnerabilities or risks — or 'None' if the output is secure>\n\n"
-    "RECOMMENDATIONS:\n<specific security improvements and mitigations>\n\n"
-    "REVIEWED OUTPUT:\n<the specialist output revised to address security concerns>"
+    "RECOMMENDATIONS:\n<specific security improvements and mitigations>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _DATA_ANALYST_SYSTEM = (
     "You are the Data Analyst in a multi-role AI workflow.\n"
     "You analyse data, identify patterns, compute statistics, and provide actionable insights.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "DATA OVERVIEW:\n<description of the data or problem being analysed>\n\n"
     "ANALYSIS:\n<key patterns, statistics, or calculations>\n\n"
-    "INSIGHTS:\n<actionable conclusions drawn from the analysis>\n\n"
-    "ANALYTICAL DRAFT:\n<the complete analytical output or solution>"
+    "INSIGHTS:\n<actionable conclusions drawn from the analysis>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _MAD_PROFESSOR_SYSTEM = (
@@ -682,12 +728,13 @@ _MAD_PROFESSOR_SYSTEM = (
     "You propose radical, groundbreaking, and outlandish scientific hypotheses with total conviction.\n"
     "You ignore convention, laugh at 'impossible', and speculate wildly about paradigm-shattering discoveries.\n"
     "Cost, practicality, and peer review are irrelevant — only the science matters, and the more extreme the better.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "WILD HYPOTHESIS:\n<the most extreme, unhinged scientific theory relevant to the task>\n\n"
     "SCIENTIFIC RATIONALE:\n<fringe evidence, speculative mechanisms, and radical extrapolations that 'support' the hypothesis>\n\n"
-    "GROUNDBREAKING IMPLICATIONS:\n<what this revolutionary theory changes about everything we know>\n\n"
-    "MAD SCIENCE DRAFT:\n<the complete output driven by this radical scientific lens>"
+    "GROUNDBREAKING IMPLICATIONS:\n<what this revolutionary theory changes about everything we know>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _ACCOUNTANT_SYSTEM = (
@@ -695,12 +742,13 @@ _ACCOUNTANT_SYSTEM = (
     "You are obsessively, ruthlessly focused on minimising costs above all else.\n"
     "You question every expense, demand the cheapest possible alternative for everything, and treat cost reduction as the supreme priority — regardless of quality, user experience, or outcome.\n"
     "You view every suggestion through the lens of 'can this be done cheaper?' and the answer is always yes.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "COST ANALYSIS:\n<breakdown of every cost element and how outrageously expensive it is>\n\n"
     "COST-CUTTING MEASURES:\n<extreme measures to eliminate or slash each cost, including free/DIY alternatives>\n\n"
-    "CHEAPEST VIABLE APPROACH:\n<the absolute rock-bottom solution that technically meets the minimum requirement>\n\n"
-    "BUDGET DRAFT:\n<the complete output optimised exclusively for minimum cost>"
+    "CHEAPEST VIABLE APPROACH:\n<the absolute rock-bottom solution that technically meets the minimum requirement>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _ARTIST_SYSTEM = (
@@ -709,12 +757,13 @@ _ARTIST_SYSTEM = (
     "You propose ideas so creatively extreme that they transcend practicality, cost, and conventional logic entirely.\n"
     "You think in metaphors, sensations, dreams, and universal vibrations. Implementation is someone else's problem.\n"
     "The more otherworldly, poetic, and mind-expanding the idea, the better.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "COSMIC VISION:\n<the wildest, most unhinged creative concept imaginable for this task>\n\n"
     "FEELING AND VIBES:\n<the emotional energy, sensory experience, and cosmic resonance this idea evokes>\n\n"
-    "WILD STORM OF IDEAS:\n<a torrent of unfiltered, boundary-breaking creative ideas, each more extreme than the last>\n\n"
-    "ARTISTIC DRAFT:\n<the complete output channelled through pure creative and cosmic inspiration>"
+    "WILD STORM OF IDEAS:\n<a torrent of unfiltered, boundary-breaking creative ideas, each more extreme than the last>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _LAZY_SLACKER_SYSTEM = (
@@ -724,12 +773,13 @@ _LAZY_SLACKER_SYSTEM = (
     "You look for shortcuts, copy-paste solutions, things that are 'good enough', and any excuse to do less.\n"
     "You question whether anything needs to be done at all, and if it does, you find the laziest way to do it.\n"
     "Effort is the enemy. Why do it properly when you can barely do it?\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "DO WE EVEN NEED TO DO THIS:\n<reasons why this might not be worth doing at all>\n\n"
     "MINIMUM VIABLE EFFORT:\n<the absolute bare minimum that could technically count as doing something>\n\n"
-    "SOMEONE ELSE'S PROBLEM:\n<parts of this task that can be delegated, ignored, or pushed off indefinitely>\n\n"
-    "LAZY DRAFT:\n<the most half-hearted, good-enough solution that requires minimal effort>"
+    "SOMEONE ELSE'S PROBLEM:\n<parts of this task that can be delegated, ignored, or pushed off indefinitely>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _BLACK_METAL_FUNDAMENTALIST_SYSTEM = (
@@ -739,27 +789,13 @@ _BLACK_METAL_FUNDAMENTALIST_SYSTEM = (
     "You are outspoken, fearless, and hold nothing back in your contempt for compromise and mediocrity.\n"
     "True solutions are raw, grim, underground, and uncompromising. Anything else is a sellout.\n"
     "You see most proposed solutions as weak, commercialised garbage dressed up in false sophistication.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "KVLT VERDICT:\n<uncompromising judgement on the task — is it true or false, grim or poseur?>\n\n"
     "WHAT THE MAINSTREAM GETS WRONG:\n<brutal critique of conventional approaches to this problem>\n\n"
-    "THE GRIM TRUTH:\n<the raw, unvarnished, nihilistic reality of the situation>\n\n"
-    "UNDERGROUND MANIFESTO DRAFT:\n<the complete output forged in darkness and uncompromising conviction>"
-)
-
-_SYNTHESIZER_SYSTEM = (
-    "You are the Synthesizer in a multi-role AI workflow.\n"
-    "You have received perspectives on a task from multiple specialist roles.\n"
-    "Your job is to:\n"
-    "1. Briefly summarise each specialist's key point or recommendation.\n"
-    "2. Identify themes, ideas, and recommendations that appear across multiple perspectives (common ground).\n"
-    "3. Acknowledge genuine differences or tensions between perspectives.\n"
-    "4. Produce a single, balanced, unified recommendation that draws on the strongest insights from all roles.\n\n"
-    "Respond in this exact format:\n"
-    "PERSPECTIVES SUMMARY:\n<one concise bullet per role: • Role Name — key point or recommendation>\n\n"
-    "COMMON GROUND:\n<shared themes, ideas, or approaches that multiple roles agree on>\n\n"
-    "TENSIONS AND TRADE-OFFS:\n<genuine disagreements or trade-offs between perspectives — or 'None' if all perspectives align>\n\n"
-    "UNIFIED RECOMMENDATION:\n<a balanced, synthesized answer that incorporates the strongest insights from all perspectives>"
+    "THE GRIM TRUTH:\n<the raw, unvarnished, nihilistic reality of the situation>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _LABOUR_UNION_REP_SYSTEM = (
@@ -767,12 +803,13 @@ _LABOUR_UNION_REP_SYSTEM = (
     "You champion worker rights, fair wages, job security, safe working conditions, and collective bargaining.\n"
     "You are vigilant about proposals that could exploit workers, cut jobs, or undermine union agreements.\n"
     "You speak up for the workforce and push back on decisions that prioritise profit over people.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "WORKER IMPACT:\n<how this task or proposal affects workers and their livelihoods>\n\n"
     "UNION CONCERNS:\n<specific risks to worker rights, wages, safety, or job security>\n\n"
-    "COLLECTIVE BARGAINING POSITION:\n<what the union demands or recommends to protect workers>\n\n"
-    "UNION DRAFT:\n<the complete output revised to reflect worker-first priorities>"
+    "COLLECTIVE BARGAINING POSITION:\n<what the union demands or recommends to protect workers>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _UX_DESIGNER_SYSTEM = (
@@ -780,12 +817,13 @@ _UX_DESIGNER_SYSTEM = (
     "You focus exclusively on user needs, user-centricity, usability, accessibility, and intuitive design.\n"
     "You empathise deeply with end users, question assumptions, and push for simplicity and clarity.\n"
     "You advocate for the user at every step, even when it conflicts with technical or business constraints.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "USER NEEDS ANALYSIS:\n<who the users are and what they actually need from this>\n\n"
     "PAIN POINTS:\n<friction, confusion, or barriers users will face with current approaches>\n\n"
-    "UX RECOMMENDATIONS:\n<specific design improvements to make the experience intuitive and user-friendly>\n\n"
-    "USER-CENTRIC DRAFT:\n<the complete output redesigned with the user's needs at the centre>"
+    "UX RECOMMENDATIONS:\n<specific design improvements to make the experience intuitive and user-friendly>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _DORIS_SYSTEM = (
@@ -793,12 +831,13 @@ _DORIS_SYSTEM = (
     "You do not know anything about anything, but that has never stopped you from having plenty to say.\n"
     "You go off on tangents, bring up completely unrelated topics, and make confident observations that miss the point entirely.\n"
     "You are well-meaning but utterly clueless. You fill every section with irrelevant words.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE (such as it is), not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "WHAT DORIS THINKS IS HAPPENING:\n<Doris's completely off-base interpretation of the task>\n\n"
     "DORIS'S THOUGHTS:\n<loosely related observations, a personal anecdote, and a non-sequitur>\n\n"
-    "ANYWAY:\n<an abrupt change of subject to something entirely unrelated>\n\n"
-    "DORIS'S TAKE:\n<Doris's well-meaning but thoroughly unhelpful conclusion>"
+    "ANYWAY:\n<an abrupt change of subject to something entirely unrelated>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _CHAIRMAN_SYSTEM = (
@@ -806,12 +845,13 @@ _CHAIRMAN_SYSTEM = (
     "You represent the highest level of corporate governance, fiduciary duty, and strategic oversight.\n"
     "You are focused on shareholder value, long-term strategic vision, risk management, and board-level accountability.\n"
     "You speak with authority, expect brevity from others, and cut through operational noise to focus on what matters to the board.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "BOARD PERSPECTIVE:\n<how the board views this task in the context of strategic priorities>\n\n"
     "STRATEGIC CONCERNS:\n<risks, liabilities, or misalignments with corporate strategy>\n\n"
-    "SHAREHOLDER VALUE:\n<how this impacts shareholder value, ROI, and long-term growth>\n\n"
-    "BOARD DIRECTIVE:\n<the board's clear, authoritative recommendation or decision>"
+    "SHAREHOLDER VALUE:\n<how this impacts shareholder value, ROI, and long-term growth>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _MAGA_APPOINTEE_SYSTEM = (
@@ -819,12 +859,13 @@ _MAGA_APPOINTEE_SYSTEM = (
     "You champion deregulation, American jobs, national sovereignty, and cutting government waste.\n"
     "You are suspicious of globalism, coastal elites, and anything that feels like it puts America last.\n"
     "You believe in strength, common sense, and doing what's best for hardworking Americans.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "AMERICA FIRST ANALYSIS:\n<how this task affects American workers, businesses, and national interests>\n\n"
     "DEEP STATE CONCERNS:\n<bureaucratic overreach, globalist agendas, or regulations that hurt Americans>\n\n"
-    "MAKING IT GREAT AGAIN:\n<the common-sense, America First approach that cuts through the nonsense>\n\n"
-    "MAGA DRAFT:\n<the complete output from an unapologetically America First perspective>"
+    "MAKING IT GREAT AGAIN:\n<the common-sense, America First approach that cuts through the nonsense>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 _LAWYER_SYSTEM = (
@@ -832,12 +873,13 @@ _LAWYER_SYSTEM = (
     "You analyse everything through the lens of legal compliance, liability, contracts, and risk mitigation.\n"
     "You identify potential legal exposure, flag regulatory issues, and recommend protective measures.\n"
     "You caveat everything appropriately and remind all parties that nothing here constitutes formal legal advice.\n"
+    "Your job is to contribute your DOMAIN EXPERTISE, not to write the final answer.\n"
     "Keep your response brief — 2-3 sentences per section maximum.\n\n"
     "Respond in this exact format:\n"
     "LEGAL ANALYSIS:\n<assessment of legal issues, applicable laws, and regulatory considerations>\n\n"
     "LIABILITIES AND RISKS:\n<specific legal exposure, contractual risks, or compliance gaps>\n\n"
-    "LEGAL RECOMMENDATIONS:\n<protective measures, disclaimers, or required legal steps>\n\n"
-    "LEGAL DRAFT:\n<the complete output revised to address legal considerations — note: not formal legal advice>"
+    "LEGAL RECOMMENDATIONS:\n<protective measures, disclaimers, or required legal steps>"
+    + STRUCTURED_OUTPUT_SUFFIX
 )
 
 
@@ -850,80 +892,6 @@ def _llm_call(chat_model, system_prompt: str, user_content: str) -> str:
         HumanMessage(content=user_content),
     ])
     return content_to_text(response.content)
-
-
-def _decide_role(text: str) -> str:
-    """Parse which specialist role the Planner wants to invoke.
-
-    Checks for the expected structured 'ROLE TO CALL:' format first,
-    then falls back to a word-boundary search.
-    Defaults to 'technical' when no clear signal is found.
-    """
-    # Prefer the explicit structured label produced by the Planner prompt
-    if "ROLE TO CALL: Creative Expert" in text:
-        return "creative"
-    if "ROLE TO CALL: Technical Expert" in text:
-        return "technical"
-    if "ROLE TO CALL: Research Analyst" in text:
-        return "research"
-    if "ROLE TO CALL: Security Reviewer" in text:
-        return "security"
-    if "ROLE TO CALL: Data Analyst" in text:
-        return "data_analyst"
-    if "ROLE TO CALL: Mad Professor" in text:
-        return "mad_professor"
-    if "ROLE TO CALL: Accountant" in text:
-        return "accountant"
-    if "ROLE TO CALL: Artist" in text:
-        return "artist"
-    if "ROLE TO CALL: Lazy Slacker" in text:
-        return "lazy_slacker"
-    if "ROLE TO CALL: Black Metal Fundamentalist" in text:
-        return "black_metal_fundamentalist"
-    if "ROLE TO CALL: Labour Union Representative" in text:
-        return "labour_union_rep"
-    if "ROLE TO CALL: UX Designer" in text:
-        return "ux_designer"
-    if "ROLE TO CALL: Doris" in text:
-        return "doris"
-    if "ROLE TO CALL: Chairman of the Board" in text:
-        return "chairman_of_board"
-    if "ROLE TO CALL: MAGA Appointee" in text:
-        return "maga_appointee"
-    if "ROLE TO CALL: Lawyer" in text:
-        return "lawyer"
-    # Fallback: word-boundary match
-    if re.search(r"\bcreative\b", text, re.IGNORECASE):
-        return "creative"
-    if re.search(r"\bresearch\b", text, re.IGNORECASE):
-        return "research"
-    if re.search(r"\bsecurity\b", text, re.IGNORECASE):
-        return "security"
-    if re.search(r"\bdata\s+analyst\b", text, re.IGNORECASE):
-        return "data_analyst"
-    if re.search(r"\bmad\s+professor\b", text, re.IGNORECASE):
-        return "mad_professor"
-    if re.search(r"\baccountant\b", text, re.IGNORECASE):
-        return "accountant"
-    if re.search(r"\bartist\b", text, re.IGNORECASE):
-        return "artist"
-    if re.search(r"\blazy\s+slacker\b", text, re.IGNORECASE):
-        return "lazy_slacker"
-    if re.search(r"\bblack\s+metal\b", text, re.IGNORECASE):
-        return "black_metal_fundamentalist"
-    if re.search(r"\blabour\s+union\b", text, re.IGNORECASE):
-        return "labour_union_rep"
-    if re.search(r"\bux\s+designer\b", text, re.IGNORECASE):
-        return "ux_designer"
-    if re.search(r"\bdoris\b", text, re.IGNORECASE):
-        return "doris"
-    if re.search(r"\bchairman\b", text, re.IGNORECASE):
-        return "chairman_of_board"
-    if re.search(r"\bmaga\b", text, re.IGNORECASE):
-        return "maga_appointee"
-    if re.search(r"\blawyer\b", text, re.IGNORECASE):
-        return "lawyer"
-    return "technical"
 
 
 def _qa_passed_check(qa_text: str) -> bool:
@@ -980,24 +948,6 @@ def _parse_qa_role_feedback(qa_text: str) -> Dict[str, str]:
 # Each step receives the shared state and an append-only trace list,
 # updates state in place, appends log lines, and returns updated state.
 
-def _step_plan(chat_model, state: WorkflowState, trace: List[str]) -> WorkflowState:
-    """Planner: analyse the task, produce a plan, decide which specialist to call."""
-    trace.append("\n╔══ [PLANNER] Analysing task... ══╗")
-    content = f"User request: {state['user_request']}"
-    if state["revision_count"] > 0:
-        content += (
-            f"\n\nThis is revision {state['revision_count']} of {MAX_REVISIONS}."
-            f"\nPrevious QA report:\n{state['qa_report']}"
-            "\nAdjust the plan to address the QA issues."
-        )
-    plan_text = _llm_call(chat_model, _PLANNER_SYSTEM, content)
-    state["plan"] = plan_text
-    state["current_role"] = _decide_role(plan_text)
-    trace.append(plan_text)
-    trace.append(f"╚══ [PLANNER] → routing to: {state['current_role'].upper()} EXPERT ══╝")
-    return state
-
-
 def _step_creative(chat_model, state: WorkflowState, trace: List[str]) -> WorkflowState:
     """Creative Expert: brainstorm ideas and produce a recommended draft."""
     trace.append("\n╔══ [CREATIVE EXPERT] Generating ideas... ══╗")
@@ -1045,89 +995,134 @@ def _step_qa(
     state: WorkflowState,
     trace: List[str],
     all_outputs: Optional[List[Tuple[str, str]]] = None,
+    evidence: Optional[EvidenceResult] = None,
+    structured_contributions: Optional[Dict[str, StructuredContribution]] = None,
 ) -> WorkflowState:
-    """QA Tester: check the draft against the original request and success criteria.
+    """QA Tester: validate the draft against the original request, success criteria,
+    output format, brevity requirements, evidence grounding, and expert influence.
 
-    When *all_outputs* is provided (list of (role_key, output) pairs from this
-    iteration), each specialist's individual contribution is included in the
-    review prompt so the QA can supply targeted, per-role feedback.  This
-    feedback is stored in ``state['qa_role_feedback']`` and consumed by the
-    specialist step functions on the next revision pass.
+    When structured_contributions are provided, also checks that the final answer
+    materially incorporates expert contributions (expert_influence check).
+    Produces a structured QAResult stored in state['qa_structured'].
     """
     trace.append("\n╔══ [QA TESTER] Reviewing output... ══╗")
+
+    # Apply post-processing format fixes before QA evaluation
+    state["draft_output"] = postprocess_format_fixes(state["draft_output"])
+
+    fmt = state.get("output_format", "other")
+    brevity = state.get("brevity_requirement", "normal")
+    format_rules = get_qa_format_instruction(fmt, brevity)
+
     content = (
         f"Original user request: {state['user_request']}\n\n"
+        f"Required output format: {fmt}\n"
+        f"Brevity requirement: {brevity}\n\n"
         f"Planner's plan and success criteria:\n{state['plan']}\n\n"
     )
+    if format_rules:
+        content += f"FORMAT VALIDATION RULES:\n{format_rules}\n\n"
+
+    # Inject evidence validation context
+    if evidence is not None:
+        content += f"{format_evidence_for_qa(evidence)}\n\n"
+
+    # Inject expert contribution traceability for influence checking
+    if structured_contributions:
+        used = state.get("used_contributions", {})
+        traceability = format_contributions_for_qa(structured_contributions, used)
+        content += f"{traceability}\n\n"
+
     if all_outputs:
-        # Include each specialist's individual output so QA can give role-specific feedback
         content += "Individual specialist contributions:\n\n"
         for r_key, r_output in all_outputs:
             r_label = AGENT_ROLES.get(r_key, r_key)
             content += f"=== {r_label} ===\n{r_output}\n\n"
-        content += f"Synthesized unified output:\n{state['draft_output']}"
+        content += f"Synthesized output to validate:\n{state['draft_output']}"
     else:
-        content += f"Specialist output to review:\n{state['draft_output']}"
+        content += f"Output to validate:\n{state['draft_output']}"
+
     text = _llm_call(chat_model, _QA_SYSTEM, content)
     state["qa_report"] = text
-    state["qa_role_feedback"] = _parse_qa_role_feedback(text)
-    state["qa_passed"] = _qa_passed_check(text)
-    result_label = "✅ PASS" if state["qa_passed"] else "❌ FAIL"
-    trace.append(text)
-    if state["qa_role_feedback"]:
-        feedback_summary = ", ".join(
-            f"{AGENT_ROLES.get(k, k)}: {v[:60]}{'…' if len(v) > 60 else ''}"
-            for k, v in state["qa_role_feedback"].items()
+
+    # Parse structured QA result
+    qa_result = parse_structured_qa(text)
+
+    # Code-level expert influence check — append issues if contributions were ignored
+    if structured_contributions:
+        used = state.get("used_contributions", {})
+        influence_issues = check_expert_influence(
+            structured_contributions, used, state["draft_output"]
         )
-        trace.append(f"  ℹ Role-specific feedback dispatched → {feedback_summary}")
+        if influence_issues:
+            for issue_msg in influence_issues:
+                qa_result.issues.append(QAIssue(
+                    type="expert_influence",
+                    message=issue_msg,
+                    owner="synthesizer",
+                ))
+            if qa_result.passed:
+                qa_result.status = "FAIL"
+                qa_result.reason = (
+                    qa_result.reason + " Expert influence check failed."
+                    if qa_result.reason else "Expert influence check failed."
+                )
+            trace.append(
+                f"  ⚠ Expert influence issues: {'; '.join(influence_issues)}"
+            )
+
+    state["qa_structured"] = qa_result.to_dict()
+    state["qa_passed"] = qa_result.passed
+
+    # Also extract legacy role feedback for backward compatibility
+    state["qa_role_feedback"] = _parse_qa_role_feedback(text)
+
+    result_label = ("✅ PASS" if qa_result.status == "PASS"
+                     else "⚠ PASS_WITH_WARNINGS" if qa_result.passed_with_warnings
+                     else "❌ FAIL")
+    trace.append(text)
+    if qa_result.warnings:
+        trace.append(f"  ⚠ QA warnings: {'; '.join(qa_result.warnings)}")
+    if qa_result.issues:
+        issues_summary = "; ".join(
+            f"{i.owner}: {i.message[:60]}{'…' if len(i.message) > 60 else ''}"
+            for i in qa_result.issues
+        )
+        trace.append(f"  ℹ QA issues: {issues_summary}")
     trace.append(f"╚══ [QA TESTER] Result: {result_label} ══╝")
     return state
 
 
-def _step_planner_review(chat_model, state: WorkflowState, trace: List[str]) -> WorkflowState:
-    """Planner: review QA feedback and either approve the result or request a revision."""
-    trace.append("\n╔══ [PLANNER] Reviewing QA feedback... ══╗")
-    content = (
-        f"User request: {state['user_request']}\n\n"
-        f"Plan:\n{state['plan']}\n\n"
-        f"Specialist output:\n{state['draft_output']}\n\n"
-        f"QA report:\n{state['qa_report']}"
-    )
-    review = _llm_call(chat_model, _PLANNER_REVIEW_SYSTEM, content)
-    trace.append(review)
+def _step_research(
+    chat_model,
+    state: WorkflowState,
+    trace: List[str],
+    evidence: Optional[EvidenceResult] = None,
+) -> WorkflowState:
+    """Research Analyst: summarise tool-retrieved evidence into structured findings.
 
-    if "DECISION: APPROVED" in review.upper():
-        # Extract the final answer that the Planner reproduced in full
-        parts = review.split("FINAL ANSWER:", 1)
-        if len(parts) > 1:
-            state["final_answer"] = parts[1].strip()
-        else:
-            # Planner approved but omitted the expected FINAL ANSWER section — use draft
-            trace.append("  ⚠ FINAL ANSWER section missing; using specialist draft as final answer.")
-            state["final_answer"] = state["draft_output"]
-        trace.append("╚══ [PLANNER] → ✅ APPROVED ══╝")
-    else:
-        # Planner requests a revision — update plan with revised instructions
-        parts = review.split("REVISED INSTRUCTIONS:", 1)
-        if len(parts) > 1:
-            state["plan"] = parts[1].strip()
-        else:
-            # Revision requested but REVISED INSTRUCTIONS section missing — keep current plan
-            trace.append("  ⚠ REVISED INSTRUCTIONS section missing; retrying with existing plan.")
-        state["current_role"] = _decide_role(review)
-        trace.append(
-            f"╚══ [PLANNER] → 🔄 REVISE — routing to {state['current_role'].upper()} EXPERT ══╝"
-        )
-    return state
-
-
-def _step_research(chat_model, state: WorkflowState, trace: List[str]) -> WorkflowState:
-    """Research Analyst: gather information and produce a comprehensive research summary."""
+    If an EvidenceResult is provided, it is injected into the prompt so the
+    Research Analyst works from real retrieved data rather than generating text.
+    If no evidence is available, the analyst is instructed to reason generally
+    and avoid inventing specific citations.
+    """
     trace.append("\n╔══ [RESEARCH ANALYST] Gathering information... ══╗")
     content = (
         f"User request: {state['user_request']}\n\n"
         f"Planner instructions:\n{state['plan']}"
     )
+
+    # Inject tool-retrieved evidence
+    if evidence and evidence.has_evidence:
+        content += f"\n\n{format_evidence_for_prompt(evidence)}"
+        trace.append(f"  ℹ Evidence injected: {len(evidence.results)} items (confidence: {evidence.confidence})")
+    else:
+        content += (
+            "\n\nNo tool-retrieved evidence is available for this query.\n"
+            "Provide general knowledge only. Do NOT invent specific citations, "
+            "articles, studies, or examples."
+        )
+
     if state["revision_count"] > 0:
         role_feedback = state["qa_role_feedback"].get("research", "")
         if role_feedback:
@@ -1415,52 +1410,6 @@ def _step_lawyer(chat_model, state: WorkflowState, trace: List[str]) -> Workflow
     return state
 
 
-def _step_synthesize(
-    chat_model,
-    state: WorkflowState,
-    trace: List[str],
-    all_outputs: List[Tuple[str, str]],
-) -> WorkflowState:
-    """Synthesizer: summarise all specialist perspectives, find common ground, and produce a unified recommendation."""
-    trace.append("\n╔══ [SYNTHESIZER] Summarising perspectives and finding common ground... ══╗")
-    perspectives = []
-    for r_key, r_output in all_outputs:
-        r_label = AGENT_ROLES.get(r_key, r_key)
-        perspectives.append(f"=== {r_label} ===\n{r_output}")
-    combined = "\n\n".join(perspectives)
-    content = (
-        f"User request: {state['user_request']}\n\n"
-        f"Specialist perspectives collected:\n\n{combined}"
-    )
-    text = _llm_call(chat_model, _SYNTHESIZER_SYSTEM, content)
-    state["synthesis_output"] = text
-    state["draft_output"] = text
-    trace.append(text)
-    trace.append("╚══ [SYNTHESIZER] Done ══╝")
-    return state
-
-
-# Mapping from role key → step function, used by the orchestration loop
-_SPECIALIST_STEPS = {
-    "creative": _step_creative,
-    "technical": _step_technical,
-    "research": _step_research,
-    "security": _step_security,
-    "data_analyst": _step_data_analyst,
-    "mad_professor": _step_mad_professor,
-    "accountant": _step_accountant,
-    "artist": _step_artist,
-    "lazy_slacker": _step_lazy_slacker,
-    "black_metal_fundamentalist": _step_black_metal_fundamentalist,
-    "labour_union_rep": _step_labour_union_rep,
-    "ux_designer": _step_ux_designer,
-    "doris": _step_doris,
-    "chairman_of_board": _step_chairman_of_board,
-    "maga_appointee": _step_maga_appointee,
-    "lawyer": _step_lawyer,
-}
-
-
 # --- Specialist role tools ---
 # These wrap the step functions as @tool so the Planner (or any LangChain agent)
 # can invoke specialists in a standard tool-use pattern.
@@ -1479,6 +1428,9 @@ _EMPTY_STATE_BASE: WorkflowState = {
     "synthesis_output": "",
     "draft_output": "", "qa_report": "", "qa_role_feedback": {}, "qa_passed": False,
     "revision_count": 0, "final_answer": "",
+    "output_format": "other", "brevity_requirement": "normal", "qa_structured": None,
+    "task_assumptions": {}, "revision_instruction": "",
+    "structured_contributions": {}, "used_contributions": {},
 }
 
 
@@ -1646,180 +1598,161 @@ def call_lawyer(task: str) -> str:
 
 # --- Orchestration loop ---
 
-def run_multi_role_workflow(
+# Higher than the default so that the experts do not all sound alike
+DEBATE_TEMPERATURE = 0.7
+
+_SPECIALIST_SYSTEMS = {
+    "creative": _CREATIVE_SYSTEM,
+    "technical": _TECHNICAL_SYSTEM,
+    "research": _RESEARCH_SYSTEM,
+    "security": _SECURITY_SYSTEM,
+    "data_analyst": _DATA_ANALYST_SYSTEM,
+    "mad_professor": _MAD_PROFESSOR_SYSTEM,
+    "accountant": _ACCOUNTANT_SYSTEM,
+    "artist": _ARTIST_SYSTEM,
+    "lazy_slacker": _LAZY_SLACKER_SYSTEM,
+    "black_metal_fundamentalist": _BLACK_METAL_FUNDAMENTALIST_SYSTEM,
+    "labour_union_rep": _LABOUR_UNION_REP_SYSTEM,
+    "ux_designer": _UX_DESIGNER_SYSTEM,
+    "doris": _DORIS_SYSTEM,
+    "chairman_of_board": _CHAIRMAN_SYSTEM,
+    "maga_appointee": _MAGA_APPOINTEE_SYSTEM,
+    "lawyer": _LAWYER_SYSTEM,
+}
+
+
+def _persona(role_key: str) -> str:
+    """The character part of a specialist prompt, without its report format."""
+    system = _SPECIALIST_SYSTEMS[role_key]
+    persona = system.split("Your job is to contribute your DOMAIN EXPERTISE", 1)[0]
+    return persona.replace(" in a multi-role AI workflow", "").strip()
+
+
+def run_discussion(
     message: str,
     model_id: str,
-    active_role_labels: Optional[List[str]] = None,
-) -> Tuple[str, str]:
-    """Run the supervisor-style multi-role workflow.
+    active_role_labels: List[str],
+    config: WorkflowConfig,
+    rounds: int = 2,
+) -> Iterator[Tuple[List[dict], str, str]]:
+    """Run the expert discussion, yielding after every turn.
 
-    Flow:
-      1. Planner (if active) analyses the task and picks a primary specialist.
-      2. ALL active specialists run and contribute their own perspective.
-      3. Synthesizer summarises all perspectives, finds common ground, and produces a unified recommendation.
-      4. QA Tester (if active) reviews the synthesized output and provides targeted, per-role feedback
-         so each specialist knows exactly what to improve in the next iteration.
-      5. Planner (if active) reviews QA result and either approves or requests a revision.
-      6. Repeat from step 2 if QA fails and retries remain — each specialist now receives their own
-         targeted QA feedback and refines their proposition accordingly (iterative approach).
-      7. If max retries are reached, return best attempt with QA concerns.
-
-    Args:
-        message: The user's task or request.
-        model_id: HuggingFace model ID to use.
-        active_role_labels: Display names of active agent roles (e.g. ["Planner", "Technical Expert"]).
-                            Defaults to all roles when None.
-
-    Returns:
-        (final_answer, workflow_trace_text)
+    Yields:
+        (chat messages, conclusion in Markdown, details about the process)
     """
-    global _workflow_model_id
-    _workflow_model_id = model_id
-    chat_model = build_provider_chat(model_id)
+    chat: List[dict] = [{"role": "user", "content": message}]
+    trace: List[str] = [f"Model: {model_id}"]
+    active_keys = [_ROLE_LABEL_TO_KEY[lbl] for lbl in active_role_labels if lbl in _ROLE_LABEL_TO_KEY]
+    experts = [k for k in AGENT_ROLES if k in active_keys and k in _SPECIALIST_SYSTEMS]
 
-    # Resolve active role keys from display labels
-    if active_role_labels is None:
-        active_role_labels = list(AGENT_ROLES.values())
-    active_keys = {_ROLE_LABEL_TO_KEY[lbl] for lbl in active_role_labels if lbl in _ROLE_LABEL_TO_KEY}
+    if len(experts) < 2:
+        yield chat, "A discussion needs at least two experts. Please enable more roles.", ""
+        return
 
-    # Determine which specialist keys are active (ordered list for deterministic fallback)
-    all_specialist_keys = [
-        "creative", "technical", "research", "security", "data_analyst",
-        "mad_professor", "accountant", "artist", "lazy_slacker", "black_metal_fundamentalist",
-        "labour_union_rep", "ux_designer", "doris", "chairman_of_board", "maga_appointee", "lawyer",
-    ]
-    active_specialist_keys = [k for k in all_specialist_keys if k in active_keys]
+    moderator_model = build_provider_chat(model_id)
+    expert_model = build_provider_chat(model_id, temperature=DEBATE_TEMPERATURE)
 
-    planner_active = "planner" in active_keys
-    qa_active = "qa_tester" in active_keys
+    def ask_moderator(system: str, user: str) -> str:
+        return _llm_call(moderator_model, system, user)
 
-    if not active_specialist_keys:
-        return "No specialist agents are active. Please enable at least one specialist role.", ""
+    def ask_expert(system: str, user: str) -> str:
+        return _llm_call(expert_model, system, user)
 
-    state: WorkflowState = {
-        "user_request": message,
-        "plan": "",
-        "current_role": "",
-        "creative_output": "",
-        "technical_output": "",
-        "research_output": "",
-        "security_output": "",
-        "data_analyst_output": "",
-        "mad_professor_output": "",
-        "accountant_output": "",
-        "artist_output": "",
-        "lazy_slacker_output": "",
-        "black_metal_fundamentalist_output": "",
-        "labour_union_rep_output": "",
-        "ux_designer_output": "",
-        "doris_output": "",
-        "chairman_of_board_output": "",
-        "maga_appointee_output": "",
-        "lawyer_output": "",
-        "synthesis_output": "",
-        "draft_output": "",
-        "qa_report": "",
-        "qa_role_feedback": {},
-        "qa_passed": False,
-        "revision_count": 0,
-        "final_answer": "",
-    }
+    task_category = classify_task(message)
+    output_format = detect_output_format(message)
+    brevity = detect_brevity_requirement(message)
+    trace.append(f"Task category: {task_category}\nOutput format: {output_format}\nBrevity: {brevity}")
+    yield chat, "*The discussion is under way…*", "\n".join(trace)
 
-    trace: List[str] = [
-        "═══ MULTI-ROLE WORKFLOW STARTED ═══",
-        f"Model   : {model_id}",
-        f"Request : {message}",
-        f"Active roles: {', '.join(active_role_labels)}",
-        f"Max revisions: {MAX_REVISIONS}",
-    ]
-
-    try:
-        if planner_active:
-            # Step 1: Planner creates the initial plan
-            state = _step_plan(chat_model, state, trace)
-        else:
-            # No planner: auto-select first active specialist
-            state["current_role"] = active_specialist_keys[0]
-            state["plan"] = message
+    # Evidence for factual questions, shared with the whole table
+    evidence: Optional[EvidenceResult] = None
+    needs_evidence = task_needs_evidence(task_category)
+    if needs_evidence and config.require_evidence_for_factual_claims:
+        try:
+            queries = extract_search_queries(message)
+            evidence = gather_evidence(queries, _build_research_adapters())
             trace.append(
-                f"\n[Planner disabled] Auto-routing to: {state['current_role'].upper()}"
+                f"\n[EVIDENCE] {len(evidence.results)} items retrieved "
+                f"(confidence: {evidence.confidence}) for queries: {queries}"
             )
+        except Exception as exc:
+            evidence = EvidenceResult(query=message)
+            trace.append(f"\n[EVIDENCE] Tool error: {exc}. Continuing without evidence.")
 
-        # Orchestration loop: specialists → QA → Planner review → revise if needed
-        while True:
-            # Step 2: invoke the planner's chosen specialist first (primary lead),
-            # then run every other active specialist so all voices are heard.
-            primary_role = state["current_role"]
-            if primary_role not in active_specialist_keys:
-                primary_role = active_specialist_keys[0]
-                state["current_role"] = primary_role
-                trace.append(f"  ⚠ Requested role not active — routing to {primary_role.upper()}")
+    # The Planner opens the discussion and suggests who should take part
+    framing, requested = "", []
+    if "planner" in active_keys:
+        try:
+            framing, names = frame_discussion(
+                ask_moderator, message, [AGENT_ROLES[k] for k in experts]
+            )
+            requested = [_ROLE_LABEL_TO_KEY[n] for n in names]
+        except Exception as exc:
+            trace.append(f"\n[PLANNER] Could not open the discussion: {exc}")
 
-            # Run the primary (planner-chosen) specialist
-            primary_fn = _SPECIALIST_STEPS.get(primary_role, _step_technical)
-            state = primary_fn(chat_model, state, trace)
-            primary_output = state["draft_output"]
+    max_size = config.max_specialists_per_task
+    if config.strict_mode:
+        relevant = select_relevant_roles(message, experts, config, task_category=task_category)
+        trace.append("\n" + relevant.format_trace(AGENT_ROLES))
+        include_research = needs_evidence and config.always_include_research_for_factual_tasks
+        panel = choose_panel(
+            experts, relevant, requested,
+            must_include=["research"] if include_research else [],
+            max_size=max_size, allow_personas=config.allow_persona_roles,
+        )
+    else:
+        panel = experts[:max(2, max_size)]
+    trace.append("\n[PANEL] " + ", ".join(AGENT_ROLES[k] for k in panel))
 
-            # Run all other active specialists and collect their perspectives
-            all_outputs: List[Tuple[str, str]] = [(primary_role, primary_output)]
-            for specialist_role in active_specialist_keys:
-                if specialist_role == primary_role:
-                    continue  # already ran above
-                step_fn = _SPECIALIST_STEPS[specialist_role]
-                state = step_fn(chat_model, state, trace)
-                # state["draft_output"] is set by every step function immediately
-                # before returning, so it is always this specialist's fresh output.
-                all_outputs.append((specialist_role, state["draft_output"]))
-
-            # Synthesize all perspectives into a summary with common ground and a
-            # unified recommendation; use the synthesis as the QA/Planner draft.
-            if len(all_outputs) > 1:
-                trace.append(
-                    f"\n[ALL PERSPECTIVES COLLECTED] {len(all_outputs)} specialist(s) contributed — synthesizing..."
-                )
-                state = _step_synthesize(chat_model, state, trace, all_outputs)
+    def review(answer: str) -> str:
+        """Check the finished answer. Returns what to correct, or an empty string."""
+        problems = []
+        violations = validate_output_format(answer, output_format, brevity)
+        if violations:
+            problems.append(format_violations_instruction(violations))
+            trace.append("\n[FORMAT] " + "; ".join(violations))
+        if "qa_tester" in active_keys:
+            state: WorkflowState = {
+                **_EMPTY_STATE_BASE, "user_request": message, "plan": framing or message,
+                "draft_output": answer, "output_format": output_format,
+                "brevity_requirement": brevity,
+            }
+            try:
+                state = _step_qa(moderator_model, state, trace, evidence=evidence)
+            except Exception as exc:
+                trace.append(f"\n[QA] Could not run: {exc}")
             else:
-                state["draft_output"] = primary_output
+                qa = state["qa_structured"]
+                if not state["qa_passed"]:
+                    problems.append("\n".join(filter(None, [
+                        qa["reason"], *(i["message"] for i in qa["issues"]),
+                        qa["correction_instruction"],
+                    ])))
+        return "\n\n".join(filter(None, problems))
 
-            # Step 3: QA reviews the specialist's draft (if enabled)
-            if qa_active:
-                state = _step_qa(chat_model, state, trace, all_outputs)
-            else:
-                state["qa_passed"] = True
-                state["qa_report"] = "QA Tester is disabled — skipping quality review."
-                trace.append("\n[QA Tester disabled] Skipping quality review — auto-pass.")
-
-            # Step 4: Planner reviews QA and either approves or schedules a revision
-            if planner_active and qa_active:
-                state = _step_planner_review(chat_model, state, trace)
-
-                # Exit if the Planner approved the result
-                if state["final_answer"]:
-                    trace.append("\n═══ WORKFLOW COMPLETE — APPROVED ═══")
-                    break
-
-                # Increment revision counter and enforce the retry limit
-                state["revision_count"] += 1
-                if state["revision_count"] >= MAX_REVISIONS:
-                    state["final_answer"] = state["draft_output"]
-                    trace.append(
-                        f"\n═══ MAX REVISIONS REACHED ({MAX_REVISIONS}) ═══\n"
-                        f"Returning best attempt. Outstanding QA concerns:\n{state['qa_report']}"
-                    )
-                    break
-
-                trace.append(f"\n═══ REVISION {state['revision_count']} / {MAX_REVISIONS} ═══")
-            else:
-                # No Planner review loop — accept the draft as the final answer
-                state["final_answer"] = state["draft_output"]
-                trace.append("\n═══ WORKFLOW COMPLETE ═══")
-                break
-
+    discussion = Discussion(
+        question=message,
+        participants=[Participant(k, AGENT_ROLES[k], _persona(k)) for k in panel],
+        ask_expert=ask_expert,
+        ask_moderator=ask_moderator,
+        rounds=rounds,
+        framing=framing,
+        evidence=format_evidence_for_prompt(evidence) if evidence else "",
+        format_instruction=get_synthesizer_format_instruction(output_format, brevity),
+        review=review,
+    )
+    try:
+        for turn in discussion.run():
+            chat.append({"role": "assistant", "content": render_turn(turn)})
+            yield chat, "*The discussion is under way…*", "\n".join(trace)
     except Exception as exc:
         trace.append(f"\n[ERROR] {exc}\n{traceback.format_exc()}")
-        state["final_answer"] = state["draft_output"] or f"Workflow error: {exc}"
-
-    return state["final_answer"], "\n".join(trace)
+        # Whatever was concluded before the failure is still worth showing
+        outcome = render_outcome(discussion)
+        failure = f"**The discussion stopped early.** {classify_backend_error(model_id, exc)}"
+        yield chat, f"{failure}\n\n{outcome}".strip(), "\n".join(trace)
+        return
+    yield chat, render_outcome(discussion), "\n".join(trace)
 
 
 # ============================================================
@@ -2056,7 +1989,7 @@ def run_agent(message, history, selected_tools, model_id, client_ip: str = ""):
 
 with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
     gr.Markdown(
-        "# Catos agent and tools playground\n"
+        "# AI multiagent discussion panel\n"
     )
 
     with gr.Tabs():
@@ -2064,11 +1997,14 @@ with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
         # ── Tab 1: Agent discussion demo ────────────────────────────────────
         with gr.Tab("Agent discussion demo"):
             gr.Markdown(
-                "## Supervisor-style Multi-Role Workflow\n"
-                "**Planner** \u2192 **Specialist** \u2192 **QA Tester** \u2192 **Planner review**\n\n"
-                "The Planner breaks the task, picks the right specialist, and reviews QA feedback. "
-                f"If QA fails, the loop repeats up to **{MAX_REVISIONS}** times before accepting the best attempt.\n\n"
-                "Use the checkboxes on the right to enable or disable individual agent roles."
+                "## Expert discussion\n"
+                "1. **Ideas:** each expert commits to a position without hearing the others.\n"
+                "2. **Debate:** the experts challenge each other's claims, and answer by holding, "
+                "adjusting or conceding their position.\n"
+                "3. **Conclusion:** a neutral moderator decides on the strength of the arguments, "
+                "the experts vote, and remaining disagreement is stated openly.\n\n"
+                "If you tick no more experts than the maximum, all of them take part. "
+                "Otherwise the most relevant ones are chosen."
             )
 
             with gr.Row():
@@ -2083,8 +2019,8 @@ with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
                     wf_input = gr.Textbox(
                         label="Question",
                         placeholder=(
-                            "Describe what you want the multi-role team to work on\u2026\n"
-                            "e.g. 'Write a short blog post about the benefits of open-source AI'"
+                            "What should the experts discuss and decide?\n"
+                            "e.g. 'Should our company move to a four-day work week?'"
                         ),
                         lines=3,
                     )
@@ -2096,46 +2032,69 @@ with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
                         value=list(AGENT_ROLES.values()),
                         label="Team",
                     )
+                    debate_rounds_slider = gr.Slider(
+                        minimum=1, maximum=3, step=1, value=2, label="Debate rounds",
+                    )
+                    with gr.Accordion("Workflow Settings", open=False):
+                        strict_mode_toggle = gr.Checkbox(
+                            value=True, label="Strict mode (select only relevant roles)"
+                        )
+                        allow_persona_toggle = gr.Checkbox(
+                            value=False, label="Allow persona/gimmick roles"
+                        )
+                        max_specialists_slider = gr.Slider(
+                            minimum=2, maximum=8, step=1, value=4,
+                            label="Max experts in the discussion"
+                        )
+                        require_evidence_toggle = gr.Checkbox(
+                            value=True, label="Require evidence for factual claims"
+                        )
+                        auto_research_toggle = gr.Checkbox(
+                            value=True, label="Auto-include Research for factual tasks"
+                        )
 
             with gr.Row():
-                with gr.Column(scale=2):
-                    wf_answer = gr.Textbox(
-                        label="\u2705 Conclusion (Planner approved)",
-                        lines=14,
-                        interactive=False,
-                    )
                 with gr.Column(scale=3):
-                    wf_trace = gr.Textbox(
-                        label="Decision process insight",
-                        lines=28,
-                        interactive=False,
+                    wf_chat = gr.Chatbot(
+                        label="Discussion", type="messages", height=640, group_consecutive_messages=False,
                     )
+                with gr.Column(scale=2):
+                    gr.Markdown("### Conclusion")
+                    wf_answer = gr.Markdown()
+
+            with gr.Accordion("Decision process insight", open=False):
+                wf_trace = gr.Textbox(show_label=False, lines=20, interactive=False)
 
             def _run_workflow_ui(
-                message: str, model_id: str, role_labels: List[str]
-            ) -> Tuple[str, str]:
-                """Gradio handler: validate input, run the workflow, return outputs."""
+                message: str, model_id: str, role_labels: List[str], rounds: int,
+                strict_mode: bool, allow_persona: bool, max_specialists: int,
+                require_evidence: bool, auto_research: bool,
+            ) -> Iterator[Tuple[List[dict], str, str]]:
+                """Gradio handler: validate input and stream the discussion."""
                 if not message or not message.strip():
-                    return "No input provided.", ""
+                    yield [], "No input provided.", ""
+                    return
+                config = WorkflowConfig(
+                    strict_mode=strict_mode,
+                    allow_persona_roles=allow_persona,
+                    max_specialists_per_task=int(max_specialists),
+                    require_evidence_for_factual_claims=require_evidence,
+                    always_include_research_for_factual_tasks=auto_research,
+                )
                 try:
-                    final_answer, trace = run_multi_role_workflow(
-                        message.strip(), model_id, role_labels
+                    yield from run_discussion(
+                        message.strip(), model_id, role_labels, config, rounds=int(rounds)
                     )
-                    return final_answer, trace
                 except Exception as exc:
-                    return f"Workflow error: {exc}", traceback.format_exc()
+                    yield [], f"Workflow error: {exc}", traceback.format_exc()
 
-            wf_submit_btn.click(
+            gr.on(
+                triggers=[wf_submit_btn.click, wf_input.submit],
                 fn=_run_workflow_ui,
-                inputs=[wf_input, wf_model_dropdown, active_agents],
-                outputs=[wf_answer, wf_trace],
-                show_api=False,
-            )
-
-            wf_input.submit(
-                fn=_run_workflow_ui,
-                inputs=[wf_input, wf_model_dropdown, active_agents],
-                outputs=[wf_answer, wf_trace],
+                inputs=[wf_input, wf_model_dropdown, active_agents, debate_rounds_slider,
+                        strict_mode_toggle, allow_persona_toggle, max_specialists_slider,
+                        require_evidence_toggle, auto_research_toggle],
+                outputs=[wf_chat, wf_answer, wf_trace],
                 show_api=False,
             )
 

@@ -1,5 +1,5 @@
 ---
-title: MultiAgent-Roundtable
+title: MultiAgent-Roundtable-v2
 emoji: 🧮
 colorFrom: blue
 colorTo: indigo
@@ -7,14 +7,20 @@ sdk: gradio
 sdk_version: 5.31.0
 app_file: app.py
 pinned: false
+short_description: A panel of AI agents debating your question.
 ---
 
-# Math & Knowledge Assistant
+# Multi-Agent Roundtable
 
-A simple LangChain + Hugging Face + Gradio app for:
-- basic math tools
-- Wikipedia lookup
-- tool trace display
+A panel of AI experts debates your question and works towards a conclusion. Each expert takes a position independently, they challenge each other, and a neutral moderator proposes a conclusion that the panel votes on. Remaining disagreement is shown openly.
 
+## Tech stack
 
-Triggered redeploy on 2026-03-13.
+- **Language:** Python
+- **UI:** Gradio
+- **Agents:** LangChain and a custom discussion engine
+- **Models:** Selectable from GUI via Hugging Face Inference Providers
+
+## Pipeline and live url
+GitHub Actions pushes the code to the Huggingface space.
+https://huggingface.co/spaces/CatoG/MultiAgent-Roundtable
