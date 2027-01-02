@@ -1995,7 +1995,7 @@ with gr.Blocks(title="LLM + Agent tools demo", theme=gr.themes.Soft()) as demo:
     with gr.Tabs():
 
         # ── Tab 1: Agent discussion demo ────────────────────────────────────
-        with gr.Tab("Agent discussion demo"):
+        with gr.Tab("Agent discussion"):
             gr.Markdown(
                 "## Expert discussion\n"
                 "1. **Ideas:** each expert commits to a position without hearing the others.\n"
